@@ -37,6 +37,12 @@
   .lexpick{max-height:150px;overflow:auto;border:1px solid var(--bd);border-radius:6px;background:#fff;padding:4px 10px;margin-bottom:10px;columns:2 260px}
   .lexpick label{display:block}
   .muted{color:var(--mut)}
+  .w{cursor:pointer;border-radius:4px;padding:0 2px}.w:hover,.w.on{background:#dbe7ff}
+  .verse{background:#fff;border:1px solid var(--bd);border-radius:8px;padding:12px 16px;margin-bottom:12px;font-size:26px;line-height:2.2}
+  td.heat{text-align:center}
+  svg.graph{width:100%;height:auto;background:#fff;border:1px solid var(--bd);border-radius:8px}
+  svg.graph text{font-size:16px;text-anchor:middle;dominant-baseline:central;pointer-events:none}
+  svg.graph g.node{cursor:pointer} svg.graph line{stroke:#c3cad6}
 </style>
 </head>
 <body>
@@ -195,8 +201,141 @@ function lexCompare(root) {
     el("div", { className: "row" }, input, go), pick, out);
 }
 
+const LETTERS = /[^ء-يٱ-ۓ]+/g;
+const bare = (s) => strip(s).replace(LETTERS, "");
+
+// ---- 5. Lexicon scorecard
+function scorecard(root) {
+  const MAX = 12;
+  const ta = el("textarea", { className: "ar", dir: "rtl", style: "min-height:56px", value: "كتاب علم ماء قلب بيت رحمة صبر ليل" });
+  const go = el("button", { className: "pri" }, "Score the lexicons");
+  const out = el("div");
+  go.onclick = async () => {
+    const words = unique(strip(ta.value).split(LETTERS).filter(Boolean)).slice(0, MAX);
+    if (!words.length) return;
+    go.disabled = true;
+    const total = (await lexicons()).length;
+    const stats = new Map(); // lexicon name -> {sen:Set, nsen:n, syn:Set, pos:Set}
+    const row = (n) => stats.get(n) || stats.set(n, { sen: new Set(), nsen: 0, syn: new Set(), pos: new Set() }).get(n);
+    const bar = el("i"), table = el("div"), note = el("div", { className: "muted" });
+    out.replaceChildren(el("div", { className: "bar" }, bar), note, table);
+    const render = (n) => {
+      const heat = (v) => el("td", { className: "heat", style: `background:rgba(22,163,74,${(0.05 + 0.6 * v / n).toFixed(2)})` }, `${v}/${n}`);
+      const rows = [...stats].sort((a, b) => b[1].sen.size - a[1].sen.size || b[1].nsen - a[1].nsen);
+      table.replaceChildren(el("table", {}, el("thead", {}, el("tr", {}, ...["Lexicon", "Words with senses", "Sense entries", "Synonyms", "Parts of speech"].map((h) => el("th", {}, h)))),
+        el("tbody", {}, ...rows.map(([name, s]) => el("tr", {}, el("td", { className: "ar" }, name), heat(s.sen.size), el("td", { className: "heat" }, String(s.nsen)), heat(s.syn.size), heat(s.pos.size))))));
+      note.textContent = `${n} of ${words.length} words done. ${stats.size} of ${total} lexicons had any hit; ${total - stats.size} had none for this list. Matching is fuzzy, so counts are entries Siwar matched.`;
+    };
+    try {
+      for (let i = 0; i < words.length; i++) {
+        for (const ep of ["senses", "synonyms", "pos"]) {
+          for (const r of await api(ep, words[i])) {
+            const s = row(r.lexiconName);
+            if (ep === "senses") { s.sen.add(words[i]); s.nsen += (r.senses || []).length || 1; }
+            else if (ep === "synonyms" && (r.synonyms || []).length) s.syn.add(words[i]);
+            else if (ep === "pos" && r.pos) s.pos.add(words[i]);
+          }
+          await sleep(300);
+        }
+        bar.style.width = (100 * (i + 1)) / words.length + "%";
+        render(i + 1);
+      }
+    } catch (e) { out.prepend(el("div", { className: "banner err" }, e.message)); }
+    go.disabled = false;
+  };
+  root.append(el("p", { className: "intro" }, `Which of Siwar's 46 lexicons are actually useful? Give it up to ${MAX} words (it uses 3 requests per word) and it counts, per lexicon, how many of them it covers and how rich the entries are.`),
+    ta, el("div", { className: "row", style: "margin-top:8px" }, go), out);
+}
+
+// ---- 6. Interactive verse reader
+function verseReader(root) {
+  const ta = el("textarea", { className: "ar", dir: "rtl", placeholder: "Paste an ayah, then tap any word", value: "الحمد لله رب العالمين" });
+  const go = el("button", { className: "pri" }, "Read");
+  const verse = el("div", { className: "verse ar" }), panel = el("div");
+  const cache = new Map();
+  const lookup = async (tok, span) => {
+    const w = bare(tok);
+    verse.querySelectorAll(".w.on").forEach((x) => x.classList.remove("on")); span.classList.add("on");
+    panel.replaceChildren(el("p", { className: "muted" }, "Asking Siwar..."));
+    try {
+      if (!cache.has(w)) cache.set(w, await Promise.all(["root", "senses", "synonyms"].map((e) => api(e, w))));
+      const [roots, senses, syn] = cache.get(w);
+      panel.replaceChildren(el("div", { className: "grid" },
+        card(`Root of ${tok}`, ...counted(roots.map((r) => r.root)).slice(0, 4).map(([t, n]) => chip(t, n)), roots.length ? "" : el("span", { className: "muted" }, "none")),
+        card("Synonyms", ...unique(syn.flatMap((s) => s.synonyms || [])).slice(0, 12).map((t) => chip(t)), syn.length ? "" : el("span", { className: "muted" }, "none"))),
+        card(`Senses (${senses.length} entries, showing 5)`, ...senses.slice(0, 5).map((s) => el("div", { className: "sense" }, el("div", { className: "lexname" }, `${s.lemma} - ${s.lexiconName}`), el("div", { className: "ar" }, (s.senses || []).slice(0, 1).join(" / ")))), senses.length ? "" : el("span", { className: "muted" }, "none")));
+    } catch (e) { err(panel, e); }
+  };
+  const render = () => {
+    verse.replaceChildren(...ta.value.split(/\s+/).filter(Boolean).map((tok) => {
+      if (!bare(tok)) return el("span", {}, tok + " ");
+      const s = el("span", { className: "w", title: "Tap for root, senses, synonyms" }, tok);
+      s.onclick = () => lookup(tok, s);
+      return el("span", {}, s, " ");
+    }));
+    panel.replaceChildren();
+  };
+  go.onclick = render; render();
+  root.append(el("p", { className: "intro" }, "A Quran reader powered by Siwar: tap any word to see its root, definitions and synonyms. Paste any ayah; diacritics are fine."), ta, el("div", { className: "row", style: "margin-top:8px" }, go), verse, panel);
+}
+
+// ---- 7. Root constellation
+function constellation(root) {
+  const NS = "http://www.w3.org/2000/svg", W = 900, H = 640, CX = W / 2, CY = H / 2;
+  const input = el("input", { type: "text", dir: "auto", value: "كتاب", placeholder: "Arabic word" });
+  const go = el("button", { className: "pri" }, "Draw");
+  const out = el("div");
+  const s = (tag, attrs = {}, text) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; return e; };
+  function node(layer, x, y, label, fill, title, onclick) {
+    const g = s("g", { class: "node", transform: `translate(${x},${y})` });
+    const r = s("rect", { fill, stroke: "#9aa5b8", rx: 14 }); const t = s("text", {}, label);
+    g.append(r, t, s("title", {}, title || "")); layer.append(g);
+    const b = t.getBBox(); r.setAttribute("x", b.x - 10); r.setAttribute("y", b.y - 5); r.setAttribute("width", b.width + 20); r.setAttribute("height", b.height + 10);
+    if (onclick) g.onclick = onclick;
+    return g;
+  }
+  go.onclick = async () => {
+    const q = input.value.trim(); if (!q) return;
+    go.disabled = true; out.replaceChildren(el("p", { className: "muted" }, "Asking Siwar..."));
+    try {
+      const hits = await api("root", q);
+      const top = counted(hits.map((h) => h.root).filter(Boolean))[0]?.[0];
+      if (!top) { out.replaceChildren(el("div", { className: "banner" }, "Siwar returned no root for this word.")); go.disabled = false; return; }
+      const fam = hits.filter((h) => h.root === top);
+      const byLemma = new Map(); for (const h of fam) { const k = bare(h.lemma); (byLemma.get(k) || byLemma.set(k, []).get(k)).push(h); }
+      const lemmas = [...byLemma].slice(0, 14);
+      const svg = s("svg", { class: "graph", viewBox: `0 0 ${W} ${H}` }), lines = s("g"), nodes = s("g");
+      svg.append(lines, nodes);
+      out.replaceChildren(el("div", { className: "banner" }, `Top root: ${top} (${hits.length} fuzzy hits, ${fam.length} on this root, ${byLemma.size} lemmas${byLemma.size > 14 ? "; showing 14" : ""}). Click a word to expand its synonyms.`), svg);
+      node(nodes, CX, CY, top, "#dbe7ff", "root");
+      lemmas.forEach(([k, hs], i) => {
+        const a = (2 * Math.PI * i) / lemmas.length - Math.PI / 2, R = lemmas.length < 5 ? 130 : 200, x = CX + R * Math.cos(a), y = CY + R * Math.sin(a);
+        lines.append(s("line", { x1: CX, y1: CY, x2: x, y2: y }));
+        let open = null;
+        node(nodes, x, y, hs[0].lemma, "#fff", `${unique(hs.map((h) => h.lexiconName)).length} lexicon(s): ${unique(hs.map((h) => h.lexiconName)).join(" / ")}`, async () => {
+          if (open) { open.forEach((n) => n.remove()); open = null; return; }
+          open = [];
+          try {
+            const syn = unique((await api("synonyms", k)).flatMap((r) => r.synonyms || [])).slice(0, 6);
+            syn.forEach((t, j) => {
+              // two staggered radii so neighbouring synonyms do not overlap
+              const b = a + (j - (syn.length - 1) / 2) * 0.42, d = 105 + (j % 2) * 55, sx = x + d * Math.cos(b), sy = y + d * Math.sin(b);
+              const ln = s("line", { x1: x, y1: y, x2: sx, y2: sy, "stroke-dasharray": "3 3" }); lines.append(ln);
+              open.push(ln, node(nodes, sx, sy, t, "#eef7ee", "synonym"));
+            });
+            if (!syn.length) open.push(node(nodes, x + 80 * Math.cos(a), y + 80 * Math.sin(a), "no synonyms", "#f6f7f9", ""));
+          } catch (e) { open = null; }
+        });
+      });
+    } catch (e) { err(out, e); }
+    go.disabled = false;
+  };
+  root.append(el("p", { className: "intro" }, "A word's neighbourhood: the root in the centre, the lemmas Siwar attaches to it around it, and each lemma's synonyms one click away. Hover a node to see which lexicons carry it."), el("div", { className: "row" }, input, go), out);
+}
+
 // ---- tabs
-const TABS = [["Word card", wordCard], ["Verse coverage", verseCoverage], ["Root family", rootFamily], ["Lexicon comparison", lexCompare]];
+const TABS = [["Word card", wordCard], ["Verse coverage", verseCoverage], ["Root family", rootFamily], ["Lexicon comparison", lexCompare],
+  ["Lexicon scorecard", scorecard], ["Verse reader", verseReader], ["Constellation", constellation]];
 const main = $("main");
 function show(i) {
   [...$("nav").children].forEach((b, j) => b.classList.toggle("on", i === j));
