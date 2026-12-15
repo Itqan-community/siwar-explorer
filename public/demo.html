@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Siwar demo - ideas</title>
+<style>
+  :root{--bd:#d8dce2;--bg:#f6f7f9;--ink:#1c2430;--mut:#6b7686;--blue:#2563eb;--grn:#16a34a;--red:#dc2626;--amb:#d97706}
+  *{box-sizing:border-box}
+  body{margin:0;font:14px/1.5 system-ui,sans-serif;color:var(--ink);background:var(--bg)}
+  header{padding:10px 16px;border-bottom:1px solid var(--bd);background:#fff;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+  header b{font-size:15px} header span,header a{color:var(--mut)}
+  nav{display:flex;gap:4px;padding:8px 16px;background:#fff;border-bottom:1px solid var(--bd);flex-wrap:wrap}
+  nav button{font:inherit;border:1px solid var(--bd);background:#fff;border-radius:6px;padding:6px 12px;cursor:pointer}
+  nav button.on{background:#dbe7ff;border-color:#9db9f5}
+  main{max-width:1100px;margin:0 auto;padding:16px}
+  .intro{color:var(--mut);margin:0 0 12px}
+  .row{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+  input[type=text],textarea{font:inherit;border:1px solid var(--bd);border-radius:6px;padding:7px 10px;background:#fff;min-width:0}
+  input[type=text]{flex:1;min-width:180px;font-size:16px} textarea{width:100%;font-size:18px;min-height:80px}
+  button.pri{font:inherit;background:var(--blue);color:#fff;border:0;border-radius:6px;padding:7px 16px;cursor:pointer}
+  button.pri:disabled{opacity:.5}
+  button.sm{font:inherit;border:1px solid var(--bd);background:#fff;border-radius:6px;padding:5px 10px;cursor:pointer}
+  .card{background:#fff;border:1px solid var(--bd);border-radius:8px;padding:12px 14px;margin-bottom:12px}
+  .card h3{margin:0 0 8px;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--mut)}
+  .ar{direction:rtl;unicode-bidi:plaintext;font-size:18px;line-height:1.8}
+  .chip{display:inline-block;background:#eef2f8;border:1px solid var(--bd);border-radius:999px;padding:1px 10px;margin:2px 3px;font-size:16px;direction:rtl}
+  .chip small{color:var(--mut);font-size:11px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+  .lexname{font-size:11px;color:var(--mut);direction:ltr;text-align:left}
+  .sense{border-top:1px solid #eef0f3;padding:6px 0}
+  .banner{background:#fff4e5;border:1px solid #f5c26b;border-radius:6px;padding:6px 10px;margin-bottom:10px}
+  .banner.err{background:#fdecec;border-color:#f3a6a6}
+  table{border-collapse:collapse;width:100%} td,th{border-bottom:1px solid var(--bd);padding:4px 8px;text-align:left}
+  .ok{color:var(--grn);font-weight:600}.no{color:var(--red);font-weight:600}
+  .bar{height:10px;background:#e3e7ee;border-radius:5px;overflow:hidden;margin:6px 0}.bar i{display:block;height:100%;background:var(--grn)}
+  .lexpick{max-height:150px;overflow:auto;border:1px solid var(--bd);border-radius:6px;background:#fff;padding:4px 10px;margin-bottom:10px;columns:2 260px}
+  .lexpick label{display:block}
+  .muted{color:var(--mut)}
+</style>
+</head>
+<body>
+<header><b>Siwar demo</b><span>four ideas on live Siwar data - internal testing, nothing is stored</span><a href="/">Open the API explorer</a></header>
+<nav id="nav"></nav>
+<main id="main"></main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => {
+  const { style, ...rest } = props;
+  const e = Object.assign(document.createElement(tag), rest);
+  if (style) e.style.cssText = style;
+  e.append(...kids);
+  return e;
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const DIAC = /[ـً-ٰٟۖ-ۭ]/g;
+const strip = (s) => s.replace(DIAC, "");
+const unique = (a) => [...new Set(a)];
+
+// ---- API (same-origin proxy; uses the explorer's remembered own key if there is one)
+let ownKey = ""; try { ownKey = localStorage.getItem("key") || ""; } catch {}
+async function api(ep, query, lexiconIds) {
+  const qs = new URLSearchParams({ query });
+  if (lexiconIds) qs.set("lexiconIds", lexiconIds);
+  const r = await fetch(`/api/v1/external/public/${ep}?${qs}`, ownKey ? { headers: { apikey: ownKey } } : {});
+  if (r.status === 429) throw new Error("Rate limited - wait a minute and retry");
+  if (!r.ok) {
+    let m = ""; try { m = JSON.parse(await r.text()).error; } catch {}
+    throw new Error(`${ep}: ${r.status}${typeof m === "string" ? " " + m : ""}`);
+  }
+  return r.json();
+}
+let lexiconsP;
+const lexicons = () => (lexiconsP ||= fetch("/api/v1/external/public/lexicons", ownKey ? { headers: { apikey: ownKey } } : {}).then((r) => r.json()));
+const lexName = (l) => l.name ?? l.title ?? l._id;
+
+const err = (box, e) => box.replaceChildren(el("div", { className: "banner err" }, e.message || String(e)));
+const chip = (t, n) => el("span", { className: "chip" }, t, n > 1 ? el("small", {}, ` x${n}`) : "");
+function counted(list) {
+  const m = new Map(); for (const x of list) m.set(x, (m.get(x) || 0) + 1);
+  return [...m].sort((a, b) => b[1] - a[1]);
+}
+const card = (title, ...kids) => el("div", { className: "card" }, el("h3", {}, title), ...kids);
+
+// ---- 1. Word card
+function wordCard(root) {
+  const input = el("input", { type: "text", dir: "auto", placeholder: "Arabic word, e.g. كتاب", value: "كتاب" });
+  const go = el("button", { className: "pri" }, "Look up");
+  const out = el("div");
+  const run = async () => {
+    const q = input.value.trim(); if (!q) return;
+    go.disabled = true; out.replaceChildren(el("p", { className: "muted" }, "Asking Siwar..."));
+    try {
+      const [roots, senses, syn, opp, pos] = await Promise.all(["root", "senses", "synonyms", "opposites", "pos"].map((e) => api(e, q)));
+      out.replaceChildren(
+        el("div", { className: "grid" },
+          card(`Roots (${roots.length} hits)`, ...counted(roots.map((r) => r.root)).slice(0, 12).map(([t, n]) => chip(t, n)), roots.length ? "" : el("span", { className: "muted" }, "none")),
+          card(`Parts of speech (${pos.length})`, ...counted(pos.map((p) => p.pos).filter(Boolean)).slice(0, 12).map(([t, n]) => chip(t, n)), pos.length ? "" : el("span", { className: "muted" }, "none"))),
+        card(`Synonyms (${syn.length} entries)`, ...syn.flatMap((s) => [el("div", { className: "lexname" }, `${s.lemma} - ${s.lexiconName}`), el("div", {}, ...(s.synonyms || []).map((t) => chip(t)))]), syn.length ? "" : el("span", { className: "muted" }, "none")),
+        card(`Opposites (${opp.length} entries)`, ...opp.flatMap((s) => [el("div", { className: "lexname" }, `${s.lemma} - ${s.lexiconName}`), el("div", {}, ...(s.opposites || s.antonyms || []).map((t) => chip(t)))]), opp.length ? "" : el("span", { className: "muted" }, "none")),
+        card(`Senses (${senses.length} entries, showing 8)`, ...senses.slice(0, 8).map((s) => el("div", { className: "sense" }, el("div", { className: "lexname" }, `${s.lemma} - ${s.lexiconName}`), el("div", { className: "ar" }, (s.senses || []).slice(0, 2).join(" / "))))));
+    } catch (e) { err(out, e); }
+    go.disabled = false;
+  };
+  go.onclick = run; input.onkeydown = (e) => e.key === "Enter" && run();
+  root.append(el("p", { className: "intro" }, "One word, everything Siwar knows: roots, parts of speech, synonyms, opposites and definitions."), el("div", { className: "row" }, input, go), out);
+}
+
+// ---- 2. Quran verse coverage
+function verseCoverage(root) {
+  const MAX = 20;
+  const ta = el("textarea", { className: "ar", dir: "rtl", placeholder: "Paste an ayah (or any Arabic text)" });
+  const sample = el("button", { className: "sm" }, "Try a sample");
+  sample.onclick = () => { ta.value = "الحمد لله رب العالمين"; };
+  const go = el("button", { className: "pri" }, "Check coverage");
+  const out = el("div");
+  go.onclick = async () => {
+    const words = unique(strip(ta.value).split(/[^ء-يٱ-ۓ]+/).filter(Boolean));
+    if (!words.length) return;
+    const shown = words.slice(0, MAX);
+    go.disabled = true;
+    const tbody = el("tbody"); const bar = el("i"); const sum = el("div", { className: "muted" });
+    out.replaceChildren(
+      words.length > MAX ? el("div", { className: "banner" }, `${words.length} distinct words; checking the first ${MAX} (shared-key rate limit).`) : "",
+      el("div", { className: "bar" }, bar), sum,
+      el("table", {}, el("thead", {}, el("tr", {}, ...["Word", "Root hits", "Sense entries", "Top root", "Covered"].map((h) => el("th", {}, h)))), tbody));
+    let covered = 0, done = 0;
+    for (const w of shown) {
+      try {
+        const [r, s] = await Promise.all([api("root", w), api("senses", w)]);
+        const ok = r.length > 0 || s.length > 0; if (ok) covered++;
+        tbody.append(el("tr", {}, el("td", { className: "ar" }, w), el("td", {}, String(r.length)), el("td", {}, String(s.length)),
+          el("td", { className: "ar" }, counted(r.map((x) => x.root))[0]?.[0] || "-"), el("td", { className: ok ? "ok" : "no" }, ok ? "yes" : "no")));
+      } catch (e) { tbody.append(el("tr", {}, el("td", { className: "ar" }, w), el("td", { colSpan: 4, className: "no" }, e.message))); }
+      done++; bar.style.width = (100 * done) / shown.length + "%";
+      sum.textContent = `${covered} of ${done} words have data in Siwar (${Math.round((100 * covered) / done)}%)`;
+      await sleep(250);
+    }
+    go.disabled = false;
+  };
+  root.append(el("p", { className: "intro" }, "Which words of a verse does Siwar actually know? Words are stripped of diacritics, de-duplicated, then looked up for roots and senses. Matching is fuzzy, so \"covered\" means Siwar returned something."),
+    ta, el("div", { className: "row", style: "margin-top:8px" }, go, sample), out);
+}
+
+// ---- 3. Root family
+function rootFamily(root) {
+  const input = el("input", { type: "text", dir: "auto", placeholder: "Three-letter root, e.g. كتب", value: "كتب" });
+  const go = el("button", { className: "pri" }, "Find family");
+  const out = el("div");
+  go.onclick = async () => {
+    const q = input.value.trim(); if (!q) return;
+    const want = strip(q).replace(/\s+/g, "");
+    go.disabled = true; out.replaceChildren(el("p", { className: "muted" }, "Asking Siwar..."));
+    try {
+      const all = await api("root", q);
+      const fam = all.filter((r) => strip(r.root || "").replace(/\s+/g, "") === want);
+      const byLemma = new Map();
+      for (const r of fam) { const k = strip(r.lemma); (byLemma.get(k) || byLemma.set(k, []).get(k)).push(r); }
+      const lemmas = [...byLemma].sort((a, b) => b[1].length - a[1].length);
+      out.replaceChildren(
+        el("div", { className: "banner" }, `Siwar returned ${all.length} fuzzy hits; ${fam.length} have exactly this root (${lemmas.length} distinct lemmas). Others: ${unique(all.map((r) => r.root)).filter((x) => strip(x).replace(/\s+/g, "") !== want).slice(0, 6).join(" , ") || "none"}`),
+        card("Lemmas sharing the root", ...lemmas.map(([l, rs]) => el("span", { className: "chip", title: unique(rs.map((r) => r.lexiconName)).join(" / ") }, rs[0].lemma, el("small", {}, ` ${unique(rs.map((r) => r.lexiconName)).length} lex.`))), lemmas.length ? "" : el("span", { className: "muted" }, "none")));
+    } catch (e) { err(out, e); }
+    go.disabled = false;
+  };
+  root.append(el("p", { className: "intro" }, "Enter a root and see the family of words Siwar attaches to it, and how many lexicons carry each word. The root endpoint is a fuzzy search, so this view keeps only exact root matches and tells you what it dropped."),
+    el("div", { className: "row" }, input, go), out);
+}
+
+// ---- 4. Lexicon comparison
+function lexCompare(root) {
+  const input = el("input", { type: "text", dir: "auto", placeholder: "Arabic word", value: "كتاب" });
+  const go = el("button", { className: "pri" }, "Compare");
+  const pick = el("div", { className: "lexpick" }, "Loading lexicons...");
+  const out = el("div");
+  lexicons().then((lx) => {
+    pick.replaceChildren(...lx.map((l, i) => el("label", {}, el("input", { type: "checkbox", value: l._id, checked: i < 3 }), ` ${lexName(l)}`)));
+  }).catch((e) => err(pick, e));
+  go.onclick = async () => {
+    const q = input.value.trim();
+    const ids = [...pick.querySelectorAll("input:checked")].map((c) => c.value).slice(0, 4);
+    const names = Object.fromEntries((await lexicons()).map((l) => [l._id, lexName(l)]));
+    if (!q || !ids.length) return;
+    go.disabled = true; out.replaceChildren(el("p", { className: "muted" }, "Asking Siwar..."));
+    try {
+      const res = await Promise.all(ids.map((id) => api("senses", q, id)));
+      out.replaceChildren(el("div", { className: "grid" }, ...ids.map((id, i) => card(`${names[id]} - ${res[i].length} entries`,
+        ...res[i].slice(0, 4).map((s) => el("div", { className: "sense" }, el("div", { className: "lexname" }, s.lemma), el("div", { className: "ar" }, (s.senses || []).slice(0, 2).join(" / ")))),
+        res[i].length ? "" : el("span", { className: "muted" }, "no entry for this word")))));
+    } catch (e) { err(out, e); }
+    go.disabled = false;
+  };
+  root.append(el("p", { className: "intro" }, "Same word, side by side across up to four lexicons - the quickest way to judge which source defines it best."),
+    el("div", { className: "row" }, input, go), pick, out);
+}
+
+// ---- tabs
+const TABS = [["Word card", wordCard], ["Verse coverage", verseCoverage], ["Root family", rootFamily], ["Lexicon comparison", lexCompare]];
+const main = $("main");
+function show(i) {
+  [...$("nav").children].forEach((b, j) => b.classList.toggle("on", i === j));
+  main.replaceChildren(); TABS[i][1](main);
+  location.hash = String(i);
+}
+TABS.forEach(([name], i) => $("nav").append(el("button", { onclick: () => show(i) }, name)));
+show(Math.min(Math.max(parseInt(location.hash.slice(1)) || 0, 0), TABS.length - 1));
+</script>
+</body>
+</html>
