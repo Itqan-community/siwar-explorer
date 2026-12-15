@@ -152,14 +152,15 @@ function lexiconPicker(input) {
     if (!Array.isArray(lexicons) || !lexicons.length) return list.append("No lexicons returned (check key).");
     const chosen = new Set(input.value.split(",").map((s) => s.trim()).filter(Boolean));
     for (const lx of lexicons) {
+      const id = String(lx._id ?? lx.id);
       const name = lx.name ?? lx.nameEn ?? lx.nameAr ?? lx.title ?? Object.values(lx).find((v) => typeof v === "string") ?? "";
-      const cb = el("input", { type: "checkbox", checked: chosen.has(String(lx.id)) });
+      const cb = el("input", { type: "checkbox", checked: chosen.has(id) });
       cb.addEventListener("change", () => {
-        cb.checked ? chosen.add(String(lx.id)) : chosen.delete(String(lx.id));
+        cb.checked ? chosen.add(id) : chosen.delete(id);
         input.value = [...chosen].join(", ");
         refreshUrl();
       });
-      list.append(el("label", {}, cb, ` ${name} (${lx.id})`));
+      list.append(el("label", {}, cb, ` ${name} (${id})`));
     }
   });
   return box;
