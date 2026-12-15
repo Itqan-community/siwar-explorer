@@ -10,6 +10,36 @@ A small Cloudflare Worker that lets the Itqan team explore the [Siwar](https://s
 
 **Live demo:** https://siwar-explorer.an-alshayea.workers.dev/demo#3 (opens the lexicon comparison tab; `#0` to `#6` select the seven demo tabs). It is behind the password gate, so ask the Itqan team for the login.
 
+## Screenshots
+
+**API Explorer** - every Siwar endpoint, built from the live spec:
+
+![API Explorer](docs/screenshots/1-explorer.png)
+
+**Word card** - root, parts of speech, synonyms and senses for one word:
+
+![Word card](docs/screenshots/2-word-card.png)
+
+**Lexicon comparison** - the same word side by side across lexicons:
+
+![Lexicon comparison](docs/screenshots/3-lexicon-comparison.png)
+
+**Lexicon scorecard** - which lexicons cover a word list, and how richly:
+
+![Lexicon scorecard](docs/screenshots/4-scorecard.png)
+
+**Verse reader** - tap any word of an ayah for its root, senses and synonyms:
+
+![Verse reader](docs/screenshots/5-verse-reader.png)
+
+**Constellation** - a root, its lemmas and their synonyms as a clickable graph:
+
+![Constellation](docs/screenshots/6-constellation.png)
+
+**On mobile** - the verse reader on a phone:
+
+<img src="docs/screenshots/12-verse-reader-mobile.png" alt="Verse reader on mobile" width="320">
+
 ## How it works
 
 ```
