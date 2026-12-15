@@ -1,0 +1,265 @@
+import { test, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import worker from "../worker/index.js";
+
+const PW = "s3cret$$";
+const SHARED = "SHARED-KEY-123";
+const auth = (pw = PW) => "Basic " + btoa("user:" + pw);
+const limiter = (ok = true) => ({ calls: [], async limit(o) { this.calls.push(o); return { success: ok }; } });
+
+let upstream; // recorded upstream calls
+let upstreamReply;
+const realFetch = globalThis.fetch;
+
+function env(over = {}) {
+  return {
+    GATE_PASSWORD: PW,
+    SIWAR_KEY: SHARED,
+    ASSETS: { fetch: async () => new Response("<html>page</html>", { headers: { "content-type": "text/html" } }) },
+    SHARED_LIMITER: limiter(),
+    GATE_LIMITER: limiter(),
+    ...over,
+  };
+}
+const req = (path, init = {}) =>
+  new Request("https://x.workers.dev" + path, { ...init, headers: { authorization: auth(), "cf-connecting-ip": "1.2.3.4", ...(init.headers || {}) } });
+
+beforeEach(() => {
+  upstream = [];
+  upstreamReply = () => new Response('{"ok":true}', { status: 200, headers: { "content-type": "application/json" } });
+  globalThis.fetch = async (url, init) => {
+    upstream.push({ url: String(url), init });
+    return upstreamReply();
+  };
+});
+test.after(() => { globalThis.fetch = realFetch; });
+
+const PUB = "/api/v1/external/public/lexicons";
+
+// ---- gate
+test("gate_NoAuthPage_Returns401WithChallenge", async () => {
+  const r = await worker.fetch(new Request("https://x/"), env());
+  assert.equal(r.status, 401);
+  assert.match(r.headers.get("www-authenticate"), /^Basic/);
+});
+test("gate_NoAuthApi_Returns401AndNeverCallsUpstream", async () => {
+  const r = await worker.fetch(new Request("https://x" + PUB), env());
+  assert.equal(r.status, 401);
+  assert.equal(upstream.length, 0);
+});
+test("gate_WrongPassword_Returns401", async () => {
+  const r = await worker.fetch(req(PUB, { headers: { authorization: auth("nope") } }), env());
+  assert.equal(r.status, 401);
+  assert.equal(upstream.length, 0);
+});
+test("gate_PrefixOfPassword_Returns401", async () => {
+  const r = await worker.fetch(req("/", { headers: { authorization: auth(PW.slice(0, -1)) } }), env());
+  assert.equal(r.status, 401);
+});
+test("gate_MalformedAuthHeader_Returns401", async () => {
+  for (const h of ["Basic !!!notbase64", "Bearer abc", "Basic "]) {
+    const r = await worker.fetch(req("/", { headers: { authorization: h } }), env());
+    assert.equal(r.status, 401, h);
+  }
+});
+test("gate_PasswordWithColon_Accepted", async () => {
+  const e = env({ GATE_PASSWORD: "a:b" });
+  const r = await worker.fetch(req("/", { headers: { authorization: "Basic " + btoa("u:a:b") } }), e);
+  assert.equal(r.status, 200);
+});
+test("gate_PasswordNotConfigured_FailsClosed", async () => {
+  const r = await worker.fetch(req("/"), env({ GATE_PASSWORD: undefined }));
+  assert.equal(r.status, 500);
+});
+test("gate_FailedAttempt_ChargesGateLimiterAndSuccessDoesNot", async () => {
+  const e = env();
+  await worker.fetch(req("/", { headers: { authorization: auth("bad") } }), e);
+  assert.equal(e.GATE_LIMITER.calls.length, 1);
+  assert.equal(e.GATE_LIMITER.calls[0].key, "1.2.3.4");
+  await worker.fetch(req("/"), e);
+  assert.equal(e.GATE_LIMITER.calls.length, 1);
+});
+test("gate_TooManyFailures_Returns429EvenForCorrectPasswordNotTried", async () => {
+  const e = env({ GATE_LIMITER: limiter(false) });
+  const r = await worker.fetch(req("/", { headers: { authorization: auth("bad") } }), e);
+  assert.equal(r.status, 429);
+  assert.ok(r.headers.get("retry-after"));
+});
+test("gate_Authenticated_ServesAssets", async () => {
+  const r = await worker.fetch(req("/"), env());
+  assert.equal(r.status, 200);
+  assert.match(await r.text(), /page/);
+});
+
+// ---- method + allowlist
+test("proxy_NonGet_Returns405", async () => {
+  for (const m of ["POST", "PUT", "DELETE", "PATCH"]) {
+    const r = await worker.fetch(req(PUB, { method: m }), env());
+    assert.equal(r.status, 405, m);
+  }
+  assert.equal(upstream.length, 0);
+});
+test("proxy_AllowedPublicAndPrivate_Forwarded", async () => {
+  for (const p of [PUB, "/api/v1/external/private/search?query=a&lexiconIds=1"]) {
+    const r = await worker.fetch(req(p), env());
+    assert.equal(r.status, 200, p);
+  }
+  assert.equal(upstream.length, 2);
+  assert.ok(upstream.every((u) => u.url.startsWith("https://siwar.ksaa.gov.sa/api/v1/external/")));
+});
+test("proxy_PathsOutsideAllowlist_Return404NeverFetched", async () => {
+  const bad = [
+    "/api/other",
+    "/api/",
+    "/api",
+    "/api/v1/external/",
+    "/api/v1/external/admin/x",
+    "/api/v1/external/public/../../admin",
+    "/api/v1/external/public/%2e%2e/admin",
+    "/api/v1/external/public/%2E%2E/admin",
+    "/api/v1/external/public//lexicons",
+    "/api/v1/external/public/a%2fb",
+    "/api/v1/external/public/a%5cb",
+    "/api/v1/external/public/a%5Cb",
+    "/api/v1/internal/public/lexicons",
+    "/api/https://evil.com/x",
+  ];
+  for (const p of bad) {
+    const r = await worker.fetch(req(p), env());
+    assert.equal(r.status, 404, p);
+  }
+  assert.equal(upstream.length, 0);
+});
+// WHATWG URL rewrites a raw backslash to "/" before the Worker sees it, so it can only land inside the allowlist.
+test("proxy_RawBackslash_NormalisedByUrlParserStaysInsideAllowlist", async () => {
+  await worker.fetch(req("/api/v1/external/public/a\\b"), env());
+  assert.equal(upstream[0].url, "https://siwar.ksaa.gov.sa/api/v1/external/public/a/b");
+});
+test("proxy_QueryDotsAreFine_NotTreatedAsTraversal", async () => {
+  const r = await worker.fetch(req(PUB + "?query=a..b"), env());
+  assert.equal(r.status, 200);
+});
+test("proxy_Spec_FetchesFixedUpstreamWithoutKeyOrLimit", async () => {
+  const e = env();
+  const r = await worker.fetch(req("/api/spec"), e);
+  assert.equal(r.status, 200);
+  assert.equal(upstream[0].url, "https://siwar.ksaa.gov.sa/api-external-json");
+  assert.equal(upstream[0].init.headers.apikey, undefined);
+  assert.equal(e.SHARED_LIMITER.calls.length, 0);
+});
+
+// ---- key handling
+test("proxy_NoUserKey_InjectsSharedKeyAndChargesLimiter", async () => {
+  const e = env();
+  await worker.fetch(req(PUB), e);
+  assert.equal(upstream[0].init.headers.apikey, SHARED);
+  assert.equal(e.SHARED_LIMITER.calls[0].key, "1.2.3.4");
+});
+test("proxy_UserKey_OverridesSharedAndSkipsLimiter", async () => {
+  const e = env();
+  await worker.fetch(req(PUB, { headers: { apikey: "MINE" } }), e);
+  assert.equal(upstream[0].init.headers.apikey, "MINE");
+  assert.equal(e.SHARED_LIMITER.calls.length, 0);
+});
+test("proxy_NoSharedKeyConfiguredAndNoUserKey_Returns500", async () => {
+  const r = await worker.fetch(req(PUB), env({ SIWAR_KEY: undefined }));
+  assert.equal(r.status, 500);
+  assert.match(await r.text(), /Shared key not configured/);
+  assert.equal(upstream.length, 0);
+});
+test("proxy_UserKeyWorksWhenSharedNotConfigured", async () => {
+  const r = await worker.fetch(req(PUB, { headers: { apikey: "MINE" } }), env({ SIWAR_KEY: undefined }));
+  assert.equal(r.status, 200);
+});
+test("proxy_SharedLimitExceeded_Returns429WithRetryAfter", async () => {
+  const r = await worker.fetch(req(PUB), env({ SHARED_LIMITER: limiter(false) }));
+  assert.equal(r.status, 429);
+  assert.ok(r.headers.get("retry-after"));
+  assert.match(await r.text(), /Rate limited/);
+  assert.equal(upstream.length, 0);
+});
+test("proxy_SharedKeyNeverInResponse", async () => {
+  upstreamReply = () => new Response("{}", { headers: { "x-echo": "n/a" } });
+  const r = await worker.fetch(req(PUB), env());
+  const dump = JSON.stringify([...r.headers]) + (await r.text());
+  assert.ok(!dump.includes(SHARED));
+});
+
+// ---- header stripping
+test("proxy_GateAuthAndCookiesNotForwarded", async () => {
+  await worker.fetch(req(PUB, { headers: { cookie: "a=b", "x-forwarded-for": "9.9.9.9" } }), env());
+  const h = Object.fromEntries(Object.entries(upstream[0].init.headers).map(([k, v]) => [k.toLowerCase(), v]));
+  assert.equal(h.authorization, undefined);
+  assert.equal(h.cookie, undefined);
+  assert.equal(h["x-forwarded-for"], undefined);
+  assert.equal(upstream[0].init.method, "GET");
+});
+test("proxy_UpstreamSetCookieNotForwarded", async () => {
+  upstreamReply = () => new Response("{}", { headers: { "set-cookie": "s=1", "content-type": "application/json" } });
+  const r = await worker.fetch(req(PUB), env());
+  assert.equal(r.headers.get("set-cookie"), null);
+  assert.equal(r.headers.get("cache-control"), "no-store");
+});
+
+// ---- encoding
+test("proxy_ArabicQuery_RoundTripsPercentEncoded", async () => {
+  await worker.fetch(req("/api/v1/external/public/root?query=" + encodeURIComponent("محرك")), env());
+  assert.equal(upstream[0].url, "https://siwar.ksaa.gov.sa/api/v1/external/public/root?query=%D9%85%D8%AD%D8%B1%D9%83");
+});
+test("proxy_RawArabicInUrl_StillEncodedUpstream", async () => {
+  await worker.fetch(req("/api/v1/external/public/root?query=محرك"), env());
+  assert.equal(upstream[0].url, "https://siwar.ksaa.gov.sa/api/v1/external/public/root?query=%D9%85%D8%AD%D8%B1%D9%83");
+});
+
+// ---- upstream errors
+test("proxy_UpstreamErrorStatuses_PassedThroughWithRawBody", async () => {
+  for (const s of [401, 403, 429, 500, 503]) {
+    upstreamReply = () => new Response('{"msg":"raw' + s + '"}', { status: s, headers: { "content-type": "application/json" } });
+    const r = await worker.fetch(req(PUB), env());
+    assert.equal(r.status, s);
+    assert.equal(await r.text(), '{"msg":"raw' + s + '"}');
+  }
+});
+test("proxy_UpstreamTimeout_Returns504", async () => {
+  globalThis.fetch = async (u, init) => {
+    upstream.push({ url: String(u), init });
+    throw new DOMException("t", "TimeoutError");
+  };
+  const r = await worker.fetch(req(PUB), env());
+  assert.equal(r.status, 504);
+  assert.match(await r.text(), /timed out after 30s/);
+});
+test("proxy_UpstreamCall_HasAbortSignal", async () => {
+  await worker.fetch(req(PUB), env());
+  assert.ok(upstream[0].init.signal instanceof AbortSignal);
+});
+test("proxy_UpstreamCall_DoesNotFollowRedirectsSoKeyStaysOnSiwar", async () => {
+  await worker.fetch(req(PUB), env());
+  assert.equal(upstream[0].init.redirect, "manual");
+});
+test("proxy_UpstreamNetworkError_Returns502", async () => {
+  globalThis.fetch = async () => { throw new TypeError("net"); };
+  const r = await worker.fetch(req(PUB), env());
+  assert.equal(r.status, 502);
+});
+
+// ---- truncation
+test("proxy_BodyOver1MB_TruncatedAndFlagged", async () => {
+  const big = "a".repeat(1024 * 1024 + 500);
+  upstreamReply = () => new Response(big, { headers: { "content-type": "application/json" } });
+  const r = await worker.fetch(req(PUB), env());
+  assert.equal(r.headers.get("x-truncated"), "1");
+  assert.equal((await r.arrayBuffer()).byteLength, 1024 * 1024);
+});
+test("proxy_BodyUnder1MB_NotFlagged", async () => {
+  const r = await worker.fetch(req(PUB), env());
+  assert.equal(r.headers.get("x-truncated"), null);
+  assert.equal(await r.text(), '{"ok":true}');
+});
+test("proxy_FullHeader_LiftsTruncation", async () => {
+  const big = "a".repeat(1024 * 1024 + 500);
+  upstreamReply = () => new Response(big);
+  const r = await worker.fetch(req(PUB, { headers: { "x-full": "1" } }), env());
+  assert.equal(r.headers.get("x-truncated"), null);
+  assert.equal((await r.arrayBuffer()).byteLength, big.length);
+});

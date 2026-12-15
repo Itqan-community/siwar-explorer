@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Siwar API Explorer</title>
+<style>
+  :root{--bd:#d8dce2;--bg:#f6f7f9;--ink:#1c2430;--mut:#6b7686;--blue:#2563eb;--grn:#16a34a;--red:#dc2626;--amb:#d97706}
+  *{box-sizing:border-box}
+  body{margin:0;font:14px/1.4 system-ui,sans-serif;color:var(--ink);height:100vh;display:flex;flex-direction:column}
+  header{padding:8px 14px;border-bottom:1px solid var(--bd);display:flex;gap:12px;align-items:center}
+  header b{font-size:15px} header span{color:var(--mut)}
+  .app{flex:1;display:flex;min-height:0}
+  aside{width:260px;border-right:1px solid var(--bd);background:var(--bg);overflow:auto;padding:8px}
+  aside h3{font-size:11px;text-transform:uppercase;color:var(--mut);margin:10px 4px 4px;letter-spacing:.04em}
+  aside summary{cursor:pointer;font-size:11px;text-transform:uppercase;color:var(--mut);margin:10px 4px 4px;letter-spacing:.04em}
+  .ep{padding:5px 8px;border-radius:5px;cursor:pointer;display:flex;gap:6px;align-items:center}
+  .ep:hover{background:#e8ecf2}.ep.on{background:#dbe7ff}
+  .m{font-size:10px;font-weight:700;color:#fff;background:var(--grn);border-radius:3px;padding:1px 4px}
+  main{flex:1;display:flex;flex-direction:column;min-width:0}
+  .bar{padding:8px;border-bottom:1px solid var(--bd);display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .bar code{flex:1;min-width:160px;border:1px solid var(--bd);border-radius:5px;padding:6px 8px;background:#fff;overflow:auto;white-space:nowrap}
+  button{font:inherit;border:1px solid var(--bd);background:#fff;border-radius:5px;padding:5px 10px;cursor:pointer}
+  button.pri{background:var(--blue);border-color:var(--blue);color:#fff}
+  button:disabled{opacity:.5;cursor:default}
+  input[type=text],input[type=password]{font:inherit;border:1px solid var(--bd);border-radius:5px;padding:5px 8px;min-width:0}
+  .form{padding:8px;border-bottom:1px solid var(--bd);display:grid;grid-template-columns:max-content 1fr;gap:6px 10px;align-items:center}
+  .form label{color:var(--mut)} .req{color:var(--red)}
+  .form input{width:100%}
+  .keyrow{padding:8px;border-bottom:1px solid var(--bd);display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .keyrow input[type=password],.keyrow input.vis{width:260px}
+  .resp{flex:1;overflow:auto;padding:8px;background:var(--bg)}
+  .meta{display:flex;gap:10px;align-items:center;margin-bottom:6px;flex-wrap:wrap}
+  .badge{font-weight:700;border-radius:4px;padding:1px 7px;color:#fff;background:var(--mut)}
+  .b2{background:var(--grn)}.b4{background:var(--amb)}.b5{background:var(--red)}
+  pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,Menlo,monospace;unicode-bidi:plaintext;background:#fff;border:1px solid var(--bd);border-radius:5px;padding:8px}
+  .banner{background:#fff4e5;border:1px solid #f5c26b;border-radius:5px;padding:6px 10px;margin-bottom:6px}
+  .banner.err{background:#fdecec;border-color:#f3a6a6}
+  table{border-collapse:collapse;width:100%;background:#fff} td,th{border:1px solid var(--bd);padding:4px 8px;text-align:left}
+  .tabs{display:flex;gap:4px}.tabs button.on{background:#dbe7ff}
+  .hist div{padding:3px 6px;cursor:pointer;border-radius:4px;font-size:12px;word-break:break-all}.hist div:hover{background:#e8ecf2}
+  .lex{max-height:140px;overflow:auto;border:1px solid var(--bd);border-radius:5px;background:#fff;padding:4px 8px;margin-top:4px}
+  .lex label{display:block;color:var(--ink)}
+  [dir=auto]{unicode-bidi:plaintext}
+  @media(max-width:700px){.app{flex-direction:column}aside{width:auto;max-height:35vh;border-right:0;border-bottom:1px solid var(--bd)}}
+</style>
+</head>
+<body>
+<header><b>Siwar API Explorer</b><span>internal testing - results are not cached or stored</span></header>
+<div class="app">
+  <aside id="side"><div id="specErr"></div><div id="eps">Loading endpoints...</div>
+    <h3>History</h3><div class="hist" id="hist"></div></aside>
+  <main>
+    <div class="bar"><span class="m">GET</span><code id="url" dir="ltr">Select an endpoint</code>
+      <button class="pri" id="send" disabled>Send</button><button id="curl" disabled>Copy as cURL</button>
+      <button id="runall">Run all public</button></div>
+    <div class="keyrow">
+      <span style="color:var(--mut)">API key</span>
+      <input type="password" id="key" placeholder="Shared key (default)" autocomplete="off" spellcheck="false">
+      <label><input type="checkbox" id="reveal"> reveal</label>
+      <label><input type="checkbox" id="remember"> Remember in this browser</label>
+    </div>
+    <div class="form" id="form"></div>
+    <div class="resp" id="resp"><span style="color:var(--mut)">Response appears here.</span></div>
+  </main>
+</div>
+<script>
+"use strict";
+const SAMPLE = "محرك";
+const $ = (id) => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids);
+  return e;
+};
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch {} },
+  del(k) { try { localStorage.removeItem(k); } catch {} },
+};
+
+let endpoints = []; // [{path, group, op, params}]
+let current = null;
+let lexicons = null;
+
+// ---------- spec
+async function loadSpec() {
+  $("specErr").replaceChildren();
+  try {
+    const r = await fetch("/api/spec");
+    if (!r.ok) throw new Error(r.status);
+    const spec = await r.json();
+    endpoints = Object.entries(spec.paths)
+      .filter(([p, v]) => v.get && p.startsWith("/api/v1/external/")) // keeps a user's own key on this origin
+      .map(([path, v]) => ({
+        path,
+        group: path.includes("/private/") ? "private" : "public",
+        name: path.split("/").pop(),
+        summary: (v.get.summary || "").split("\n")[0],
+        params: (v.get.parameters || []).filter((p) => p.in === "query"),
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    renderList();
+  } catch {
+    $("eps").replaceChildren();
+    $("specErr").replaceChildren(el("div", { className: "banner err" },
+      "Couldn't load the endpoint list from Siwar. ", el("button", { onclick: loadSpec }, "Retry")));
+  }
+}
+
+function renderList() {
+  const box = $("eps");
+  box.replaceChildren();
+  for (const group of ["public", "private"]) {
+    const items = endpoints.filter((e) => e.group === group).map((e) => {
+      const d = el("div", { className: "ep", title: e.summary, onclick: () => select(e) }, el("span", { className: "m" }, "GET"), e.name);
+      d.dataset.path = e.path;
+      return d;
+    });
+    if (group === "public") box.append(el("h3", {}, `Public (${items.length})`), ...items);
+    else box.append(el("details", {}, el("summary", {}, `Private (${items.length})`), ...items));
+  }
+}
+
+function select(e, values = {}) {
+  current = e;
+  document.querySelectorAll(".ep").forEach((n) => n.classList.toggle("on", n.dataset.path === e.path));
+  const form = $("form");
+  form.replaceChildren();
+  for (const p of e.params) {
+    const input = el("input", { type: "text", name: p.name, dir: "auto" });
+    input.value = values[p.name] ?? p.schema?.example ?? "";
+    input.addEventListener("input", refreshUrl);
+    form.append(el("label", {}, p.name, p.required ? el("span", { className: "req" }, " *") : ""), input);
+    if (p.name === "lexiconIds") form.append(el("span"), lexiconPicker(input));
+  }
+  $("send").disabled = $("curl").disabled = false;
+  refreshUrl();
+}
+
+function lexiconPicker(input) {
+  const box = el("details", {}, el("summary", {}, "Pick lexicons"));
+  const list = el("div", { className: "lex" }, "Loading...");
+  box.append(list);
+  box.addEventListener("toggle", async () => {
+    if (!box.open) return;
+    if (!lexicons) {
+      const r = await call("/api/v1/external/public/lexicons");
+      try { lexicons = JSON.parse(r.text); } catch { lexicons = []; }
+    }
+    list.replaceChildren();
+    if (!Array.isArray(lexicons) || !lexicons.length) return list.append("No lexicons returned (check key).");
+    const chosen = new Set(input.value.split(",").map((s) => s.trim()).filter(Boolean));
+    for (const lx of lexicons) {
+      const name = lx.name ?? lx.nameEn ?? lx.nameAr ?? lx.title ?? Object.values(lx).find((v) => typeof v === "string") ?? "";
+      const cb = el("input", { type: "checkbox", checked: chosen.has(String(lx.id)) });
+      cb.addEventListener("change", () => {
+        cb.checked ? chosen.add(String(lx.id)) : chosen.delete(String(lx.id));
+        input.value = [...chosen].join(", ");
+        refreshUrl();
+      });
+      list.append(el("label", {}, cb, ` ${name} (${lx.id})`));
+    }
+  });
+  return box;
+}
+
+function values() {
+  return Object.fromEntries([...$("form").querySelectorAll("input[name]")].map((i) => [i.name, i.value.trim()]));
+}
+function pathWithQuery() {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(values())) if (v) qs.set(k, v);
+  const s = qs.toString();
+  return current.path + (s ? "?" + s : "");
+}
+function refreshUrl() { $("url").textContent = decodeURIComponent(pathWithQuery()); }
+
+// ---------- request
+const fmtSize = (n) => (n > 1048576 ? (n / 1048576).toFixed(1) + " MB" : n > 1024 ? (n / 1024).toFixed(1) + " KB" : n + " B");
+const userKey = () => $("key").value.trim();
+
+async function call(path, extra = {}) {
+  const headers = { ...extra };
+  if (userKey()) headers.apikey = userKey();
+  const t0 = performance.now();
+  try {
+    const r = await fetch(path, { headers });
+    const buf = await r.arrayBuffer();
+    return { status: r.status, ms: Math.round(performance.now() - t0), size: buf.byteLength,
+      text: new TextDecoder().decode(buf), truncated: r.headers.get("x-truncated") === "1" };
+  } catch {
+    return { status: 0, ms: Math.round(performance.now() - t0), size: 0, text: "", truncated: false };
+  }
+}
+
+function message(status) {
+  if (status === 401 || status === 403) return "Invalid or unapproved API key";
+  if (status === 429) return "Rate limited";
+  if (status === 504 || status >= 500 || status === 0) return "Siwar is unavailable (timed out after 30s)";
+  return "";
+}
+
+function pretty(text) {
+  try { return JSON.stringify(JSON.parse(text), null, 2); } catch { return text; }
+}
+
+function showResult(r, path) {
+  const box = $("resp");
+  box.replaceChildren();
+  const cls = r.status >= 500 || r.status === 0 ? "b5" : r.status >= 400 ? "b4" : r.status ? "b2" : "b5";
+  const copy = el("button", { onclick: () => navigator.clipboard.writeText(pretty(r.text)) }, "Copy");
+  box.append(el("div", { className: "meta" },
+    el("span", { className: "badge " + cls }, r.status || "ERR"), `${r.ms} ms`, fmtSize(r.size), copy));
+  const msg = message(r.status);
+  if (msg) box.append(el("div", { className: "banner err" }, msg));
+  if (r.truncated) {
+    box.append(el("div", { className: "banner" }, "Truncated at 1 MB. ",
+      el("button", { onclick: () => download(path) }, "Download full JSON")));
+  }
+  box.append(el("pre", { dir: "auto" }, pretty(r.text)));
+}
+
+async function download(path) {
+  const r = await call(path, { "x-full": "1" });
+  const a = el("a", { href: URL.createObjectURL(new Blob([r.text], { type: "application/json" })), download: current.name + ".json" });
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+async function send() {
+  const missing = current.params.filter((p) => p.required && !values()[p.name]);
+  if (missing.length) {
+    $("resp").replaceChildren(el("div", { className: "banner err" }, `Required: ${missing.map((p) => p.name).join(", ")}`));
+    return;
+  }
+  const path = pathWithQuery();
+  $("send").disabled = true;
+  const r = await call(path);
+  $("send").disabled = false;
+  showResult(r, path);
+  addHistory(current.path, values());
+}
+
+// ---------- history (never stores keys)
+const hist = () => { try { return JSON.parse(store.get("hist") || "[]"); } catch { return []; } };
+function addHistory(path, vals) {
+  const h = [{ path, vals }, ...hist().filter((x) => JSON.stringify(x) !== JSON.stringify({ path, vals }))].slice(0, 20);
+  store.set("hist", JSON.stringify(h));
+  renderHistory();
+}
+function renderHistory() {
+  $("hist").replaceChildren(...hist().map((h) => el("div", {
+    dir: "auto",
+    onclick: () => { const e = endpoints.find((x) => x.path === h.path); if (e) select(e, h.vals); },
+  }, `${h.path.split("/").slice(-2).join("/")} ${Object.values(h.vals).filter(Boolean).join(" | ")}`)));
+}
+
+// ---------- cURL
+function copyCurl() {
+  const own = userKey();
+  const shown = !own ? "$SIWAR_KEY" : $("reveal").checked ? own : own.slice(0, 4) + "..." ;
+  const url = "https://siwar.ksaa.gov.sa" + pathWithQuery();
+  const q = (s) => "'" + s.replace(/'/g, "'\\''") + "'";
+  navigator.clipboard.writeText(`curl ${q(url)} -H "apikey: ${shown}"`);
+}
+
+// ---------- run all
+async function runAll() {
+  const box = $("resp");
+  const tbody = el("tbody");
+  box.replaceChildren(el("div", { className: "banner" }, `Running public endpoints with sample word ${SAMPLE} (~1 req/sec)...`),
+    el("table", {}, el("thead", {}, el("tr", {}, ...["Endpoint", "Status", "ms", "Size", "Result"].map((h) => el("th", {}, h)))), tbody));
+  $("runall").disabled = true;
+  for (const e of endpoints.filter((x) => x.group === "public")) {
+    const qs = new URLSearchParams();
+    for (const p of e.params) if (p.name === "query") qs.set("query", SAMPLE);
+    const r = await call(e.path + (qs.toString() ? "?" + qs : ""));
+    const ok = r.status >= 200 && r.status < 300;
+    tbody.append(el("tr", {}, el("td", {}, e.name), el("td", {}, String(r.status || "ERR")), el("td", {}, String(r.ms)),
+      el("td", {}, fmtSize(r.size)), el("td", { style: `color:var(--${ok ? "grn" : "red"})` }, ok ? "PASS" : "FAIL " + message(r.status))));
+    await new Promise((res) => setTimeout(res, 1000));
+  }
+  $("runall").disabled = false;
+}
+
+// ---------- wiring
+$("send").onclick = send;
+$("curl").onclick = copyCurl;
+$("runall").onclick = runAll;
+$("reveal").onchange = (e) => { $("key").type = e.target.checked ? "text" : "password"; };
+$("remember").onchange = (e) => (e.target.checked ? store.set("key", userKey()) : store.del("key"));
+$("key").oninput = () => { if ($("remember").checked) store.set("key", userKey()); };
+const saved = store.get("key");
+if (saved) { $("key").value = saved; $("remember").checked = true; }
+renderHistory();
+loadSpec();
+</script>
+</body>
+</html>
