@@ -6,6 +6,8 @@ A small Cloudflare Worker that lets the Itqan team explore the [Siwar](https://s
 - `public/demo.html` - four idea demos on live data: word card, verse coverage, root family, lexicon comparison.
 - `worker/index.js` - password gate plus a same-origin proxy to Siwar. Siwar sends no CORS headers, so browsers cannot call it directly.
 
+**Live demo:** https://siwar-explorer.an-alshayea.workers.dev/demo#3 (opens the lexicon comparison tab; `#0` to `#3` select the four demo tabs). It is behind the password gate, so ask the Itqan team for the login.
+
 ## How it works
 
 ```
