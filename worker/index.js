@@ -121,11 +121,16 @@ async function proxy(request, env, url, ip) {
 
 export default {
   async fetch(request, env) {
+    const url = new URL(request.url);
+    // Old *.workers.dev bookmarks go to the custom domain. Target comes from config only, never from the request.
+    if (env.CANONICAL_HOST && url.hostname.endsWith(".workers.dev") && url.host !== env.CANONICAL_HOST) {
+      return Response.redirect(`https://${env.CANONICAL_HOST}${url.pathname}${url.search}`, 301);
+    }
+
     const ip = request.headers.get("cf-connecting-ip") || "unknown";
     const denied = await gate(request, env, ip);
     if (denied) return denied;
 
-    const url = new URL(request.url);
     if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
       if (request.method !== "GET") return json(405, "Method not allowed", { allow: "GET" });
       return proxy(request, env, url, ip);

@@ -8,7 +8,7 @@ A small Cloudflare Worker that lets the Itqan team explore the [Siwar](https://s
 - `benchmark/` - `node benchmark/run.mjs` compares Siwar roots with Quran morphology roots (`gold-roots.json`); the latest run is in `benchmark/REPORT.md`.
 - `worker/index.js` - password gate plus a same-origin proxy to Siwar. Siwar sends no CORS headers, so browsers cannot call it directly.
 
-**Live demo:** https://siwar-explorer.an-alshayea.workers.dev/demo#3 (opens the lexicon comparison tab; `#0` to `#6` select the seven demo tabs). It is behind the password gate, so ask the Itqan team for the login.
+**Live demo:** https://siwar-explorer.itqan.dev/demo#3 (opens the lexicon comparison tab; `#0` to `#6` select the seven demo tabs). It is behind the password gate, so ask the Itqan team for the login.
 
 ## Screenshots
 
@@ -73,7 +73,7 @@ Nothing account-specific is committed. You do not need to deploy to contribute: 
 export CLOUDFLARE_ACCOUNT_ID=<your account id>   # in your shell only; never commit it
 ```
 
-If your login has more than one account, this variable is what stops wrangler picking the wrong one. Change the `name` in `wrangler.jsonc` and the `namespace_id` values under `ratelimits` if they clash with something of yours. The Itqan team deploys the official copy with its own account id.
+If your login has more than one account, this variable is what stops wrangler picking the wrong one. Change the `name` in `wrangler.jsonc` and the `namespace_id` values under `ratelimits` if they clash with something of yours, and delete the `routes` and `vars` entries: they claim `siwar-explorer.itqan.dev` and redirect `*.workers.dev` visitors there, which only works on the Itqan account. The Itqan team deploys the official copy with its own account id; the old `siwar-explorer.an-alshayea.workers.dev` address redirects to the custom domain.
 
 ```bash
 npx wrangler secret put GATE_PASSWORD   # long and random (20+ chars)

@@ -263,3 +263,37 @@ test("proxy_FullHeader_LiftsTruncation", async () => {
   assert.equal(r.headers.get("x-truncated"), null);
   assert.equal((await r.arrayBuffer()).byteLength, big.length);
 });
+
+// ---- canonical host redirect (old workers.dev URL -> custom domain)
+const CANON = "siwar-explorer.itqan.dev";
+const at = (host, path = "/", init = {}) => new Request("https://" + host + path, init);
+
+test("redirect_WorkersDevHost_301ToCanonicalBeforeTheGate", async () => {
+  const r = await worker.fetch(at("siwar-explorer.an-alshayea.workers.dev", "/demo?x=1#3"), env({ CANONICAL_HOST: CANON }));
+  assert.equal(r.status, 301);
+  assert.equal(r.headers.get("location"), "https://" + CANON + "/demo?x=1");
+  assert.equal(upstream.length, 0);
+});
+test("redirect_ApiPathOnWorkersDev_KeepsPathAndQuery", async () => {
+  const r = await worker.fetch(at("a.b.workers.dev", PUB + "?q=%D9%83"), env({ CANONICAL_HOST: CANON }));
+  assert.equal(r.headers.get("location"), "https://" + CANON + PUB + "?q=%D9%83");
+  assert.equal(upstream.length, 0);
+});
+test("redirect_CanonicalHost_StillGated", async () => {
+  const r = await worker.fetch(at(CANON), env({ CANONICAL_HOST: CANON }));
+  assert.equal(r.status, 401);
+});
+test("redirect_NotConfigured_NoRedirect", async () => {
+  const r = await worker.fetch(at("a.b.workers.dev"), env());
+  assert.equal(r.status, 401);
+});
+test("redirect_NonWorkersDevHosts_NoRedirect", async () => {
+  for (const h of ["localhost:8787", "notworkers.dev", "a.workers.dev.evil.com"]) {
+    const r = await worker.fetch(at(h), env({ CANONICAL_HOST: CANON }));
+    assert.equal(r.status, 401, h);
+  }
+});
+test("redirect_DoubleSlashPath_StaysOnCanonicalHost", async () => {
+  const r = await worker.fetch(at("a.b.workers.dev", "//evil.com/x"), env({ CANONICAL_HOST: CANON }));
+  assert.equal(new URL(r.headers.get("location")).host, CANON);
+});
