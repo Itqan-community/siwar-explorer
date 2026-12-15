@@ -67,7 +67,13 @@ Open the printed URL and sign in with any username and the `GATE_PASSWORD` you s
 
 ## Deploy
 
-`wrangler.jsonc` pins `account_id` to the Itqan Cloudflare account. If you deploy elsewhere, change it (and the `namespace_id` values under `ratelimits` if they clash).
+Nothing account-specific is committed. You do not need to deploy to contribute: `npm test` and `npx wrangler dev` run locally. To deploy your own copy, point wrangler at your Cloudflare account and set your own secrets:
+
+```bash
+export CLOUDFLARE_ACCOUNT_ID=<your account id>   # in your shell only; never commit it
+```
+
+If your login has more than one account, this variable is what stops wrangler picking the wrong one. Change the `name` in `wrangler.jsonc` and the `namespace_id` values under `ratelimits` if they clash with something of yours. The Itqan team deploys the official copy with its own account id.
 
 ```bash
 npx wrangler secret put GATE_PASSWORD   # long and random (20+ chars)
