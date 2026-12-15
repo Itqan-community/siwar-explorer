@@ -44,9 +44,10 @@
   svg.graph text{font-size:16px;text-anchor:middle;dominant-baseline:central;pointer-events:none}
   svg.graph g.node{cursor:pointer} svg.graph line{stroke:#c3cad6}
 </style>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Readex+Pro:wght@300;400;500;600&family=JetBrains+Mono&display=swap"><link rel="stylesheet" href="/theme.css">
 </head>
 <body>
-<header><b>Siwar demo</b><span>four ideas on live Siwar data - internal testing, nothing is stored</span><a href="/">Open the API explorer</a></header>
+<header><b>Siwar demo</b><span>seven ideas on live Siwar data - internal testing, nothing is stored</span><a href="/">Open the API explorer</a></header>
 <nav id="nav"></nav>
 <main id="main"></main>
 <script>
@@ -220,7 +221,7 @@ function scorecard(root) {
     const bar = el("i"), table = el("div"), note = el("div", { className: "muted" });
     out.replaceChildren(el("div", { className: "bar" }, bar), note, table);
     const render = (n) => {
-      const heat = (v) => el("td", { className: "heat", style: `background:rgba(22,163,74,${(0.05 + 0.6 * v / n).toFixed(2)})` }, `${v}/${n}`);
+      const heat = (v) => el("td", { className: "heat", style: `background:rgba(35,110,91,${(0.05 + 0.6 * v / n).toFixed(2)})` }, `${v}/${n}`);
       const rows = [...stats].sort((a, b) => b[1].sen.size - a[1].sen.size || b[1].nsen - a[1].nsen);
       table.replaceChildren(el("table", {}, el("thead", {}, el("tr", {}, ...["Lexicon", "Words with senses", "Sense entries", "Synonyms", "Parts of speech"].map((h) => el("th", {}, h)))),
         el("tbody", {}, ...rows.map(([name, s]) => el("tr", {}, el("td", { className: "ar" }, name), heat(s.sen.size), el("td", { className: "heat" }, String(s.nsen)), heat(s.syn.size), heat(s.pos.size))))));
@@ -307,7 +308,7 @@ function constellation(root) {
       const svg = s("svg", { class: "graph", viewBox: `0 0 ${W} ${H}` }), lines = s("g"), nodes = s("g");
       svg.append(lines, nodes);
       out.replaceChildren(el("div", { className: "banner" }, `Top root: ${top} (${hits.length} fuzzy hits, ${fam.length} on this root, ${byLemma.size} lemmas${byLemma.size > 14 ? "; showing 14" : ""}). Click a word to expand its synonyms.`), svg);
-      node(nodes, CX, CY, top, "#dbe7ff", "root");
+      node(nodes, CX, CY, top, "#cfe5dc", "root");
       lemmas.forEach(([k, hs], i) => {
         const a = (2 * Math.PI * i) / lemmas.length - Math.PI / 2, R = lemmas.length < 5 ? 130 : 200, x = CX + R * Math.cos(a), y = CY + R * Math.sin(a);
         lines.append(s("line", { x1: CX, y1: CY, x2: x, y2: y }));
@@ -321,7 +322,7 @@ function constellation(root) {
               // two staggered radii so neighbouring synonyms do not overlap
               const b = a + (j - (syn.length - 1) / 2) * 0.42, d = 105 + (j % 2) * 55, sx = x + d * Math.cos(b), sy = y + d * Math.sin(b);
               const ln = s("line", { x1: x, y1: y, x2: sx, y2: sy, "stroke-dasharray": "3 3" }); lines.append(ln);
-              open.push(ln, node(nodes, sx, sy, t, "#eef7ee", "synonym"));
+              open.push(ln, node(nodes, sx, sy, t, "#e8f3ee", "synonym"));
             });
             if (!syn.length) open.push(node(nodes, x + 80 * Math.cos(a), y + 80 * Math.sin(a), "no synonyms", "#f6f7f9", ""));
           } catch (e) { open = null; }

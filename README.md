@@ -3,10 +3,12 @@
 A small Cloudflare Worker that lets the Itqan team explore the [Siwar](https://siwar.ksaa.gov.sa) Arabic lexicon API and judge its data (roots, senses, synonyms, Quranic coverage) before building on it.
 
 - `public/index.html` - Postman-style API explorer. The endpoint list is built from Siwar's live OpenAPI spec, so nothing is hardcoded.
-- `public/demo.html` - four idea demos on live data: word card, verse coverage, root family, lexicon comparison.
+- `public/demo.html` - seven idea demos on live data: word card, verse coverage, root family, lexicon comparison, lexicon scorecard, interactive verse reader, root constellation graph.
+- `public/theme.css` - shared styling that follows the itqan.dev design tokens (brand greens, Readex Pro, radii, shadows).
+- `benchmark/` - `node benchmark/run.mjs` compares Siwar roots with Quran morphology roots (`gold-roots.json`); the latest run is in `benchmark/REPORT.md`.
 - `worker/index.js` - password gate plus a same-origin proxy to Siwar. Siwar sends no CORS headers, so browsers cannot call it directly.
 
-**Live demo:** https://siwar-explorer.an-alshayea.workers.dev/demo#3 (opens the lexicon comparison tab; `#0` to `#3` select the four demo tabs). It is behind the password gate, so ask the Itqan team for the login.
+**Live demo:** https://siwar-explorer.an-alshayea.workers.dev/demo#3 (opens the lexicon comparison tab; `#0` to `#6` select the seven demo tabs). It is behind the password gate, so ask the Itqan team for the login.
 
 ## How it works
 
@@ -50,7 +52,7 @@ Never commit a key or password. If the shell expands `$`, single-quote the value
 - **Use a strong gate password.** The failed-attempt limiter is only a speed bump: it is charged on misses and not consulted on hits, so a long random password is what stops guessing.
 - `run_worker_first: true` in `wrangler.jsonc` is what keeps static pages behind the gate. Do not remove it.
 - Siwar lexicon ids are `_id`, not `id`. Check field names in real responses before relying on them.
-- `root` is a fuzzy search, not a lemmatizer, so "found" does not mean "correct root".
+- `root` is a fuzzy search, not a lemmatizer, so "found" does not mean "correct root". On 53 Quranic words Siwar's most frequent root was right 66% of the time (89% had the right root somewhere in the hits), and the bogus root `ء ب ء` won for 18 unrelated words; see `benchmark/REPORT.md`.
 - The shared key is a public-tier key: all `private/*` endpoints return 400/403 with it. Paste a private-tier key into the page to test them.
 - Public `examples` returns 500 on Siwar's side (`Cannot read properties of undefined`), and public `conjugations` returned `[]` for every word we tried.
 - Siwar's terms and rate limits have not been reviewed: internal testing only, and no caching or redistribution of responses.
