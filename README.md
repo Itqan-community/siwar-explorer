@@ -94,6 +94,8 @@ Never commit a key or password. If the shell expands `$`, single-quote the value
 
 ## Contributing
 
+Get assigned to an issue before you start: see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 Backend changes (`worker/`) are test-first: add a failing test in `test/worker.test.js`, then the code. The frontend is plain HTML/JS with no build step and no framework; keep it that way unless there is a concrete need. Build DOM with `textContent`/`createElement`, never `innerHTML` with data.
 
 ## License
