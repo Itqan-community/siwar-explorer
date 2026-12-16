@@ -2,9 +2,7 @@ import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import worker from "../worker/index.js";
 
-const PW = "s3cret$$";
 const SHARED = "SHARED-KEY-123";
-const auth = (pw = PW) => "Basic " + btoa("user:" + pw);
 const limiter = (ok = true) => ({ calls: [], async limit(o) { this.calls.push(o); return { success: ok }; } });
 
 let upstream; // recorded upstream calls
@@ -13,16 +11,15 @@ const realFetch = globalThis.fetch;
 
 function env(over = {}) {
   return {
-    GATE_PASSWORD: PW,
     SIWAR_KEY: SHARED,
     ASSETS: { fetch: async () => new Response("<html>page</html>", { headers: { "content-type": "text/html" } }) },
     SHARED_LIMITER: limiter(),
-    GATE_LIMITER: limiter(),
+    OPEN_LIMITER: limiter(),
     ...over,
   };
 }
 const req = (path, init = {}) =>
-  new Request("https://x.workers.dev" + path, { ...init, headers: { authorization: auth(), "cf-connecting-ip": "1.2.3.4", ...(init.headers || {}) } });
+  new Request("https://x.workers.dev" + path, { ...init, headers: { "cf-connecting-ip": "1.2.3.4", ...(init.headers || {}) } });
 
 beforeEach(() => {
   upstream = [];
@@ -36,59 +33,13 @@ test.after(() => { globalThis.fetch = realFetch; });
 
 const PUB = "/api/v1/external/public/lexicons";
 
-// ---- gate
-test("gate_NoAuthPage_Returns401WithChallenge", async () => {
-  const r = await worker.fetch(new Request("https://x/"), env());
-  assert.equal(r.status, 401);
-  assert.match(r.headers.get("www-authenticate"), /^Basic/);
-});
-test("gate_NoAuthApi_Returns401AndNeverCallsUpstream", async () => {
-  const r = await worker.fetch(new Request("https://x" + PUB), env());
-  assert.equal(r.status, 401);
-  assert.equal(upstream.length, 0);
-});
-test("gate_WrongPassword_Returns401", async () => {
-  const r = await worker.fetch(req(PUB, { headers: { authorization: auth("nope") } }), env());
-  assert.equal(r.status, 401);
-  assert.equal(upstream.length, 0);
-});
-test("gate_PrefixOfPassword_Returns401", async () => {
-  const r = await worker.fetch(req("/", { headers: { authorization: auth(PW.slice(0, -1)) } }), env());
-  assert.equal(r.status, 401);
-});
-test("gate_MalformedAuthHeader_Returns401", async () => {
-  for (const h of ["Basic !!!notbase64", "Bearer abc", "Basic "]) {
-    const r = await worker.fetch(req("/", { headers: { authorization: h } }), env());
-    assert.equal(r.status, 401, h);
+// ---- open access
+test("fetch_AnonymousPageAndApi_Returns200", async () => {
+  for (const p of ["/", "/demo", PUB]) {
+    const r = await worker.fetch(new Request("https://x" + p), env());
+    assert.equal(r.status, 200, p);
   }
-});
-test("gate_PasswordWithColon_Accepted", async () => {
-  const e = env({ GATE_PASSWORD: "a:b" });
-  const r = await worker.fetch(req("/", { headers: { authorization: "Basic " + btoa("u:a:b") } }), e);
-  assert.equal(r.status, 200);
-});
-test("gate_PasswordNotConfigured_FailsClosed", async () => {
-  const r = await worker.fetch(req("/"), env({ GATE_PASSWORD: undefined }));
-  assert.equal(r.status, 500);
-});
-test("gate_FailedAttempt_ChargesGateLimiterAndSuccessDoesNot", async () => {
-  const e = env();
-  await worker.fetch(req("/", { headers: { authorization: auth("bad") } }), e);
-  assert.equal(e.GATE_LIMITER.calls.length, 1);
-  assert.equal(e.GATE_LIMITER.calls[0].key, "1.2.3.4");
-  await worker.fetch(req("/"), e);
-  assert.equal(e.GATE_LIMITER.calls.length, 1);
-});
-test("gate_TooManyFailures_Returns429EvenForCorrectPasswordNotTried", async () => {
-  const e = env({ GATE_LIMITER: limiter(false) });
-  const r = await worker.fetch(req("/", { headers: { authorization: auth("bad") } }), e);
-  assert.equal(r.status, 429);
-  assert.ok(r.headers.get("retry-after"));
-});
-test("gate_Authenticated_ServesAssets", async () => {
-  const r = await worker.fetch(req("/"), env());
-  assert.equal(r.status, 200);
-  assert.match(await r.text(), /page/);
+  assert.equal(upstream.length, 1);
 });
 
 // ---- method + allowlist
@@ -146,6 +97,7 @@ test("proxy_Spec_FetchesFixedUpstreamWithoutKeyOrLimit", async () => {
   assert.equal(upstream[0].url, "https://siwar.ksaa.gov.sa/api-external-json");
   assert.equal(upstream[0].init.headers.apikey, undefined);
   assert.equal(e.SHARED_LIMITER.calls.length, 0);
+  assert.equal(e.OPEN_LIMITER.calls[0].key, "1.2.3.4");
 });
 
 // ---- key handling
@@ -160,7 +112,16 @@ test("proxy_UserKey_OverridesSharedAndSkipsLimiter", async () => {
   await worker.fetch(req(PUB, { headers: { apikey: "MINE" } }), e);
   assert.equal(upstream[0].init.headers.apikey, "MINE");
   assert.equal(e.SHARED_LIMITER.calls.length, 0);
+  assert.equal(e.OPEN_LIMITER.calls[0].key, "1.2.3.4");
 });
+for (const [name, path, headers] of [["OwnKey", PUB, { apikey: "MINE" }], ["Spec", "/api/spec", {}]]) {
+  test(`proxy_${name}OverOpenLimit_Returns429`, async () => {
+    const r = await worker.fetch(req(path, { headers }), env({ OPEN_LIMITER: limiter(false) }));
+    assert.equal(r.status, 429);
+    assert.ok(r.headers.get("retry-after"));
+    assert.equal(upstream.length, 0);
+  });
+}
 test("proxy_NoSharedKeyConfiguredAndNoUserKey_Returns500", async () => {
   const r = await worker.fetch(req(PUB), env({ SIWAR_KEY: undefined }));
   assert.equal(r.status, 500);
@@ -186,8 +147,8 @@ test("proxy_SharedKeyNeverInResponse", async () => {
 });
 
 // ---- header stripping
-test("proxy_GateAuthAndCookiesNotForwarded", async () => {
-  await worker.fetch(req(PUB, { headers: { cookie: "a=b", "x-forwarded-for": "9.9.9.9" } }), env());
+test("proxy_AuthAndCookiesNotForwarded", async () => {
+  await worker.fetch(req(PUB, { headers: { authorization: "Basic dTpw", cookie: "a=b", "x-forwarded-for": "9.9.9.9" } }), env());
   const h = Object.fromEntries(Object.entries(upstream[0].init.headers).map(([k, v]) => [k.toLowerCase(), v]));
   assert.equal(h.authorization, undefined);
   assert.equal(h.cookie, undefined);
@@ -268,7 +229,7 @@ test("proxy_FullHeader_LiftsTruncation", async () => {
 const CANON = "siwar-explorer.itqan.dev";
 const at = (host, path = "/", init = {}) => new Request("https://" + host + path, init);
 
-test("redirect_WorkersDevHost_301ToCanonicalBeforeTheGate", async () => {
+test("redirect_WorkersDevHost_301ToCanonical", async () => {
   const r = await worker.fetch(at("siwar-explorer.an-alshayea.workers.dev", "/demo?x=1#3"), env({ CANONICAL_HOST: CANON }));
   assert.equal(r.status, 301);
   assert.equal(r.headers.get("location"), "https://" + CANON + "/demo?x=1");
@@ -279,18 +240,18 @@ test("redirect_ApiPathOnWorkersDev_KeepsPathAndQuery", async () => {
   assert.equal(r.headers.get("location"), "https://" + CANON + PUB + "?q=%D9%83");
   assert.equal(upstream.length, 0);
 });
-test("redirect_CanonicalHost_StillGated", async () => {
+test("redirect_CanonicalHost_Served", async () => {
   const r = await worker.fetch(at(CANON), env({ CANONICAL_HOST: CANON }));
-  assert.equal(r.status, 401);
+  assert.equal(r.status, 200);
 });
 test("redirect_NotConfigured_NoRedirect", async () => {
   const r = await worker.fetch(at("a.b.workers.dev"), env());
-  assert.equal(r.status, 401);
+  assert.equal(r.status, 200);
 });
 test("redirect_NonWorkersDevHosts_NoRedirect", async () => {
   for (const h of ["localhost:8787", "notworkers.dev", "a.workers.dev.evil.com"]) {
     const r = await worker.fetch(at(h), env({ CANONICAL_HOST: CANON }));
-    assert.equal(r.status, 401, h);
+    assert.equal(r.status, 200, h);
   }
 });
 test("redirect_DoubleSlashPath_StaysOnCanonicalHost", async () => {

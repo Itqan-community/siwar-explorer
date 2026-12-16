@@ -12,48 +12,6 @@ const json = (status, error, extra = {}) =>
     headers: { "content-type": "application/json", "cache-control": "no-store", ...extra },
   });
 
-async function sha256(s) {
-  return new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
-}
-
-// Hash both sides so length never leaks, then compare without early exit.
-async function passwordMatches(given, expected) {
-  const [a, b] = await Promise.all([sha256(given), sha256(expected)]);
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
-  return diff === 0;
-}
-
-function basicPassword(header) {
-  const m = /^Basic (\S+)$/.exec(header || "");
-  if (!m) return null;
-  let decoded;
-  try {
-    decoded = new TextDecoder().decode(Uint8Array.from(atob(m[1]), (c) => c.charCodeAt(0)));
-  } catch {
-    return null;
-  }
-  const i = decoded.indexOf(":");
-  return i < 0 ? null : decoded.slice(i + 1);
-}
-
-const challenge = () =>
-  new Response("Unauthorized", {
-    status: 401,
-    headers: { "www-authenticate": 'Basic realm="Siwar Explorer", charset="UTF-8"', "cache-control": "no-store" },
-  });
-
-async function gate(request, env, ip) {
-  if (!env.GATE_PASSWORD) return json(500, "Gate not configured");
-  const given = basicPassword(request.headers.get("authorization"));
-  if (given !== null && (await passwordMatches(given, env.GATE_PASSWORD))) return null;
-  // The limiter is only a speed bump: it is charged on misses and not consulted on hits,
-  // so a long random GATE_PASSWORD is what actually stops guessing.
-  const { success } = await env.GATE_LIMITER.limit({ key: ip });
-  if (!success) return json(429, "Too many failed attempts", { "retry-after": "60" });
-  return challenge();
-}
-
 async function readCapped(res, full) {
   if (full || !res.body) return { body: res.body, truncated: false };
   const reader = res.body.getReader();
@@ -88,17 +46,13 @@ async function proxy(request, env, url, ip) {
   if (!isSpec && (UNSAFE_PATH.test(rawPath) || !API_PATH.test(url.pathname))) return json(404, "Not found");
 
   const headers = { accept: "application/json" };
-  if (!isSpec) {
-    const own = request.headers.get("apikey");
-    if (own) {
-      headers.apikey = own;
-    } else {
-      if (!env.SIWAR_KEY) return json(500, "Shared key not configured");
-      const { success } = await env.SHARED_LIMITER.limit({ key: ip });
-      if (!success) return json(429, "Rate limited", { "retry-after": "60" });
-      headers.apikey = env.SIWAR_KEY;
-    }
-  }
+  const own = isSpec ? null : request.headers.get("apikey");
+  const shared = !isSpec && !own;
+  if (shared && !env.SIWAR_KEY) return json(500, "Shared key not configured");
+  // Spec and own-key calls don't spend the shared key, but still must not turn the Worker into an unmetered relay.
+  const { success } = await (shared ? env.SHARED_LIMITER : env.OPEN_LIMITER).limit({ key: ip });
+  if (!success) return json(429, "Rate limited", { "retry-after": "60" });
+  if (!isSpec) headers.apikey = own || env.SIWAR_KEY;
 
   // URL re-serialises the query, percent-encoding any raw Arabic as UTF-8.
   const target = isSpec ? SPEC_URL : UPSTREAM + url.pathname + url.search;
@@ -128,9 +82,6 @@ export default {
     }
 
     const ip = request.headers.get("cf-connecting-ip") || "unknown";
-    const denied = await gate(request, env, ip);
-    if (denied) return denied;
-
     if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
       if (request.method !== "GET") return json(405, "Method not allowed", { allow: "GET" });
       return proxy(request, env, url, ip);
