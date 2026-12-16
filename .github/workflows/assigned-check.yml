@@ -1,13 +1,13 @@
 name: Assigned check
-# pull_request_target so it can comment on fork PRs. It checks out the base branch only:
-# never check out or run the PR's code here.
+# Plain pull_request: GitHub blocks pull_request_target on public repos by default.
+# Fork PRs get a read-only token. A PR editing this check is held for a maintainer (see CONTRIBUTING.md).
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, synchronize]
 permissions:
   contents: read
   issues: read
-  pull-requests: write
+  pull-requests: read
 jobs:
   assigned:
     runs-on: ubuntu-latest

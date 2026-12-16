@@ -32,10 +32,10 @@ test("check_AuthorAssignedToLinkedIssue_Passes", async () => {
   assert.equal(r.failed, null);
   assert.equal(r.posted.length, 0);
 });
-test("check_NoLinkedIssue_FailsAndComments", async () => {
+test("check_NoLinkedIssue_FailsWithoutNeedingWriteAccess", async () => {
   const r = await run();
   assert.match(r.failed, /Closes #/);
-  assert.equal(r.posted.length, 1);
+  assert.equal(r.posted.length, 0);
 });
 test("check_IssueAssignedToSomeoneElseOrNobody_Fails", async () => {
   for (const who of [["omar"], []]) assert.match((await run({ issues: [issue(3, who)] })).failed, /#3/);
@@ -52,9 +52,4 @@ test("check_MaintainerOrBot_Exempt", async () => {
   assert.equal((await run({ permission: "write" })).failed, null);
   assert.equal((await run({ permission: "admin" })).failed, null);
   assert.equal((await run({ type: "Bot" })).failed, null);
-});
-test("check_AlreadyCommented_FailsWithoutCommentingAgain", async () => {
-  const r = await run({ comments: [{ body: "<!-- assigned-check --> x", user: { type: "Bot" } }] });
-  assert.ok(r.failed);
-  assert.equal(r.posted.length, 0);
 });

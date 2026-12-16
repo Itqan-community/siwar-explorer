@@ -1,5 +1,4 @@
 // A PR from a non-maintainer must close an issue that is assigned to its author.
-const MARKER = "<!-- assigned-check -->";
 const QUERY = `query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
@@ -29,14 +28,5 @@ export default async function check({ github, context, core }) {
   const problem = issues.length
     ? `${others.map((i) => "#" + i.number).join(", ")} is not assigned to @${user.login}.`
     : "No issue is linked. Add `Closes #<number>` to the description.";
-  const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: number });
-  if (!comments.some((c) => c.user?.type === "Bot" && c.body?.includes(MARKER))) {
-    await github.rest.issues.createComment({
-      owner,
-      repo,
-      issue_number: number,
-      body: `${MARKER}\nThanks for the pull request. ${problem}\n\nComment on the issue and wait until a maintainer assigns it to you, then edit this PR's description to run the check again. See [CONTRIBUTING.md](https://github.com/${owner}/${repo}/blob/main/CONTRIBUTING.md).`,
-    });
-  }
-  core.setFailed(`${problem} Link it with "Closes #<number>" once it is assigned to you.`);
+  core.setFailed(`${problem} Comment on the issue, wait until a maintainer assigns it to you, then link it with "Closes #<number>". See CONTRIBUTING.md.`);
 }
