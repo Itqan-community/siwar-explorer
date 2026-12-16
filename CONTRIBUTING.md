@@ -7,4 +7,24 @@
 3. Open a pull request with `Closes #<number>` in the description. A check fails if the issue is not assigned to you.
 4. If you can no longer work on it, say so on the issue so someone else can take it.
 
+You can hold up to two open tasks at a time.
+
+## Security-critical changes
+
+Passing PRs that only touch `public/`, `docs/`, `benchmark/`, `test/` or `README.md` can be merged after a quick review, and are then deployed. Everything else waits for a maintainer, including:
+
+- `worker/` (holds the shared Siwar key)
+- `.github/` (runs with repository access)
+- `wrangler.jsonc`, `package.json`, `package-lock.json`
+- symlinks, submodules, executable files, `_headers`, `_redirects`
+
+A PR is also held if it:
+
+- loads scripts, styles or other code from a new external site
+- sends data anywhere except this site's `/api`
+- reads or changes the visitor's saved API key (`localStorage`) in a new way
+- renders data with `innerHTML`, `eval` or similar
+- contains a key, token or password
+- removes or weakens tests
+
 Setup, tests and code conventions are in the [README](README.md#develop).
