@@ -11,11 +11,12 @@ You can hold up to two open tasks at a time.
 
 ## Security-critical changes
 
-Passing PRs that only touch `public/`, `docs/`, `benchmark/`, `test/` or `README.md` can be merged after a quick review, and are then deployed. Everything else waits for a maintainer, including:
+Passing PRs that only touch `public/`, `README.md`, or data and docs files in `docs/`, `benchmark/` and `test/` can be merged after a quick review, and are then deployed. Everything else waits for a maintainer, including:
 
 - `worker/` (holds the shared Siwar key)
 - `.github/` (runs with repository access)
 - `wrangler.jsonc`, `package.json`, `package-lock.json`
+- test files, and any script outside `public/`
 - symlinks, submodules, executable files, `_headers`, `_redirects`
 
 A PR is also held if it:
