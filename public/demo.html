@@ -346,5 +346,6 @@ function show(i) {
 TABS.forEach(([name], i) => $("nav").append(el("button", { onclick: () => show(i) }, name)));
 show(Math.min(Math.max(parseInt(location.hash.slice(1)) || 0, 0), TABS.length - 1));
 </script>
+<!-- test of the contributor flow, will not be merged -->
 </body>
 </html>
