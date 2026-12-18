@@ -90,13 +90,26 @@ function counted(list) {
 }
 const card = (title, ...kids) => el("div", { className: "card" }, el("h3", {}, title), ...kids);
 
+// ---- shareable URL: #<tab>?q=<word>; plain #<tab> links keep working
+let currentTab = 0, currentQ = "";
+function remember(q) {
+  currentQ = q;
+  location.hash = q ? `#${currentTab}?q=${encodeURIComponent(q)}` : `#${currentTab}`;
+}
+function parseHash() {
+  const h = location.hash.slice(1), at = h.indexOf("?");
+  const n = parseInt(at < 0 ? h : h.slice(0, at), 10);
+  return { tab: Number.isNaN(n) ? 0 : n, q: at < 0 ? "" : new URLSearchParams(h.slice(at + 1)).get("q") || "" };
+}
+
 // ---- 1. Word card
-function wordCard(root) {
-  const input = el("input", { type: "text", dir: "auto", placeholder: "Arabic word, e.g. كتاب", value: "كتاب" });
+function wordCard(root, initial) {
+  const input = el("input", { type: "text", dir: "auto", placeholder: "Arabic word, e.g. كتاب", value: initial || "كتاب" });
   const go = el("button", { className: "pri" }, "Look up");
   const out = el("div");
   const run = async () => {
     const q = input.value.trim(); if (!q) return;
+    remember(q);
     go.disabled = true; out.replaceChildren(el("p", { className: "muted" }, "Asking Siwar..."));
     try {
       const [roots, senses, syn, opp, pos] = await Promise.all(["root", "senses", "synonyms", "opposites", "pos"].map((e) => api(e, q)));
@@ -112,12 +125,13 @@ function wordCard(root) {
   };
   go.onclick = run; input.onkeydown = (e) => e.key === "Enter" && run();
   root.append(el("p", { className: "intro" }, "One word, everything Siwar knows: roots, parts of speech, synonyms, opposites and definitions."), el("div", { className: "row" }, input, go), out);
+  if (initial) run();
 }
 
 // ---- 2. Quran verse coverage
-function verseCoverage(root) {
+function verseCoverage(root, initial) {
   const MAX = 20;
-  const ta = el("textarea", { className: "ar", dir: "rtl", placeholder: "Paste an ayah (or any Arabic text)" });
+  const ta = el("textarea", { className: "ar", dir: "rtl", placeholder: "Paste an ayah (or any Arabic text)", value: initial });
   const sample = el("button", { className: "sm" }, "Try a sample");
   sample.onclick = () => { ta.value = "الحمد لله رب العالمين"; };
   const go = el("button", { className: "pri" }, "Check coverage");
@@ -125,6 +139,7 @@ function verseCoverage(root) {
   go.onclick = async () => {
     const words = unique(strip(ta.value).split(/[^ء-يٱ-ۓ]+/).filter(Boolean));
     if (!words.length) return;
+    remember(ta.value.trim());
     const shown = words.slice(0, MAX);
     go.disabled = true;
     const tbody = el("tbody"); const bar = el("i"); const sum = el("div", { className: "muted" });
@@ -148,15 +163,17 @@ function verseCoverage(root) {
   };
   root.append(el("p", { className: "intro" }, "Which words of a verse does Siwar actually know? Words are stripped of diacritics, de-duplicated, then looked up for roots and senses. Matching is fuzzy, so \"covered\" means Siwar returned something."),
     ta, el("div", { className: "row", style: "margin-top:8px" }, go, sample), out);
+  if (initial) go.onclick();
 }
 
 // ---- 3. Root family
-function rootFamily(root) {
-  const input = el("input", { type: "text", dir: "auto", placeholder: "Three-letter root, e.g. كتب", value: "كتب" });
+function rootFamily(root, initial) {
+  const input = el("input", { type: "text", dir: "auto", placeholder: "Three-letter root, e.g. كتب", value: initial || "كتب" });
   const go = el("button", { className: "pri" }, "Find family");
   const out = el("div");
   go.onclick = async () => {
     const q = input.value.trim(); if (!q) return;
+    remember(q);
     const want = strip(q).replace(/\s+/g, "");
     go.disabled = true; out.replaceChildren(el("p", { className: "muted" }, "Asking Siwar..."));
     try {
@@ -173,11 +190,12 @@ function rootFamily(root) {
   };
   root.append(el("p", { className: "intro" }, "Enter a root and see the family of words Siwar attaches to it, and how many lexicons carry each word. The root endpoint is a fuzzy search, so this view keeps only exact root matches and tells you what it dropped."),
     el("div", { className: "row" }, input, go), out);
+  if (initial) go.onclick();
 }
 
 // ---- 4. Lexicon comparison
-function lexCompare(root) {
-  const input = el("input", { type: "text", dir: "auto", placeholder: "Arabic word", value: "كتاب" });
+function lexCompare(root, initial) {
+  const input = el("input", { type: "text", dir: "auto", placeholder: "Arabic word", value: initial || "كتاب" });
   const go = el("button", { className: "pri" }, "Compare");
   const pick = el("div", { className: "lexpick" }, "Loading lexicons...");
   const out = el("div");
@@ -189,6 +207,7 @@ function lexCompare(root) {
     const ids = [...pick.querySelectorAll("input:checked")].map((c) => c.value).slice(0, 4);
     const names = Object.fromEntries((await lexicons()).map((l) => [l._id, lexName(l)]));
     if (!q || !ids.length) return;
+    remember(q);
     go.disabled = true; out.replaceChildren(el("p", { className: "muted" }, "Asking Siwar..."));
     try {
       const res = await Promise.all(ids.map((id) => api("senses", q, id)));
@@ -200,20 +219,23 @@ function lexCompare(root) {
   };
   root.append(el("p", { className: "intro" }, "Same word, side by side across up to four lexicons - the quickest way to judge which source defines it best."),
     el("div", { className: "row" }, input, go), pick, out);
+  // wait for the lexicon checkboxes before auto-searching a shared link
+  if (initial) lexicons().then(() => go.onclick()).catch(() => {});
 }
 
 const LETTERS = /[^ء-يٱ-ۓ]+/g;
 const bare = (s) => strip(s).replace(LETTERS, "");
 
 // ---- 5. Lexicon scorecard
-function scorecard(root) {
+function scorecard(root, initial) {
   const MAX = 12;
-  const ta = el("textarea", { className: "ar", dir: "rtl", style: "min-height:56px", value: "كتاب علم ماء قلب بيت رحمة صبر ليل" });
+  const ta = el("textarea", { className: "ar", dir: "rtl", style: "min-height:56px", value: initial || "كتاب علم ماء قلب بيت رحمة صبر ليل" });
   const go = el("button", { className: "pri" }, "Score the lexicons");
   const out = el("div");
   go.onclick = async () => {
     const words = unique(strip(ta.value).split(LETTERS).filter(Boolean)).slice(0, MAX);
     if (!words.length) return;
+    remember(ta.value.trim());
     go.disabled = true;
     const total = (await lexicons()).length;
     const stats = new Map(); // lexicon name -> {sen:Set, nsen:n, syn:Set, pos:Set}
@@ -246,11 +268,12 @@ function scorecard(root) {
   };
   root.append(el("p", { className: "intro" }, `Which of Siwar's 46 lexicons are actually useful? Give it up to ${MAX} words (it uses 3 requests per word) and it counts, per lexicon, how many of them it covers and how rich the entries are.`),
     ta, el("div", { className: "row", style: "margin-top:8px" }, go), out);
+  if (initial) go.onclick();
 }
 
 // ---- 6. Interactive verse reader
-function verseReader(root) {
-  const ta = el("textarea", { className: "ar", dir: "rtl", placeholder: "Paste an ayah, then tap any word", value: "الحمد لله رب العالمين" });
+function verseReader(root, initial) {
+  const ta = el("textarea", { className: "ar", dir: "rtl", placeholder: "Paste an ayah, then tap any word", value: initial || "الحمد لله رب العالمين" });
   const go = el("button", { className: "pri" }, "Read");
   const verse = el("div", { className: "verse ar" }), panel = el("div");
   const cache = new Map();
@@ -276,14 +299,14 @@ function verseReader(root) {
     }));
     panel.replaceChildren();
   };
-  go.onclick = render; render();
+  go.onclick = () => { remember(ta.value.trim()); render(); }; render();
   root.append(el("p", { className: "intro" }, "A Quran reader powered by Siwar: tap any word to see its root, definitions and synonyms. Paste any ayah; diacritics are fine."), ta, el("div", { className: "row", style: "margin-top:8px" }, go), verse, panel);
 }
 
 // ---- 7. Root constellation
-function constellation(root) {
+function constellation(root, initial) {
   const NS = "http://www.w3.org/2000/svg", W = 900, H = 640, CX = W / 2, CY = H / 2;
-  const input = el("input", { type: "text", dir: "auto", value: "كتاب", placeholder: "Arabic word" });
+  const input = el("input", { type: "text", dir: "auto", value: initial || "كتاب", placeholder: "Arabic word" });
   const go = el("button", { className: "pri" }, "Draw");
   const out = el("div");
   const s = (tag, attrs = {}, text) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; return e; };
@@ -297,6 +320,7 @@ function constellation(root) {
   }
   go.onclick = async () => {
     const q = input.value.trim(); if (!q) return;
+    remember(q);
     go.disabled = true; out.replaceChildren(el("p", { className: "muted" }, "Asking Siwar..."));
     try {
       const hits = await api("root", q);
@@ -332,19 +356,28 @@ function constellation(root) {
     go.disabled = false;
   };
   root.append(el("p", { className: "intro" }, "A word's neighbourhood: the root in the centre, the lemmas Siwar attaches to it around it, and each lemma's synonyms one click away. Hover a node to see which lexicons carry it."), el("div", { className: "row" }, input, go), out);
+  if (initial) go.onclick();
 }
 
 // ---- tabs
 const TABS = [["Word card", wordCard], ["Verse coverage", verseCoverage], ["Root family", rootFamily], ["Lexicon comparison", lexCompare],
   ["Lexicon scorecard", scorecard], ["Verse reader", verseReader], ["Constellation", constellation]];
 const main = $("main");
-function show(i) {
+function show(i, q = "") {
+  i = Math.min(Math.max(i, 0), TABS.length - 1);
+  q = q.trim();
+  currentTab = i;
   [...$("nav").children].forEach((b, j) => b.classList.toggle("on", i === j));
-  main.replaceChildren(); TABS[i][1](main);
-  location.hash = String(i);
+  main.replaceChildren(); TABS[i][1](main, q);
+  remember(q);
 }
 TABS.forEach(([name], i) => $("nav").append(el("button", { onclick: () => show(i) }, name)));
-show(Math.min(Math.max(parseInt(location.hash.slice(1)) || 0, 0), TABS.length - 1));
+addEventListener("hashchange", () => {
+  const { tab, q } = parseHash();
+  if (tab !== currentTab || q.trim() !== currentQ) show(tab, q);
+});
+const start = parseHash();
+show(start.tab, start.q);
 </script>
 </body>
 </html>
