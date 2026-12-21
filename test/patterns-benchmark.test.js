@@ -8,19 +8,24 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
   AuthError,
+  DEFAULT_BASE_URL,
   computeMetrics,
   createClient,
   createFixtureClient,
   normalizePattern,
   patternSkeleton,
   renderReport,
+  resolveClientConfig,
   runBenchmark,
 } from "../benchmark/run-patterns.mjs";
 import {
+  alignmentKey,
   buildGoldDataset,
+  classifyAlignment,
   deriveReferenceEntry,
   parseCsv,
   selectVerseRows,
+  validateLocationCoverage,
   verbPatternFromTag,
 } from "../benchmark/build-gold-patterns.mjs";
 
@@ -98,6 +103,32 @@ test("patterns_normalize_KeepsDistinctVowelsAndShadda", () => {
   assert.equal(patternSkeleton("فَعَّلَ"), "فععل");
   assert.notEqual(patternSkeleton("فَعَّلَ"), patternSkeleton("فَعَلَ"));
   assert.equal(patternSkeleton("فَاعِل"), patternSkeleton("فاعل"));
+});
+
+test("patterns_normalize_PreservesFinalShaddaSukunAndCanonicalOrdering", () => {
+  // Regression: final shadda must not be removed like a final vowel.
+  assert.equal(normalizePattern("فَعَلّ"), "فَعَلّ");
+  assert.notEqual(normalizePattern("فَعَلّ"), normalizePattern("فَعَل"));
+  assert.equal(normalizePattern("فُعْلِيّ"), "فُعْلِيّ");
+  // Final sukun is significant and must be preserved.
+  assert.equal(normalizePattern("فَعَلْ"), "فَعَلْ");
+  assert.notEqual(normalizePattern("فَعَلْ"), normalizePattern("فَعَل"));
+  assert.equal(normalizePattern("فِلْ"), "فِلْ");
+  assert.equal(normalizePattern("فَعِّلْ"), "فَعِّلْ");
+  // Shadda combined with a final vowel: remove the vowel, keep shadda.
+  assert.equal(normalizePattern("فَعَلَّ"), "فَعَلّ");
+  assert.equal(normalizePattern("فَعَلُّ"), "فَعَلّ");
+  assert.equal(normalizePattern("فَعَلٌّ"), "فَعَلّ");
+  assert.equal(normalizePattern("فَعَلٍّ"), "فَعَلّ");
+  // Shadda plus sukun: preserve both.
+  assert.equal(normalizePattern("فَعَلّْ"), "فَعَلّْ");
+  // Canonical Unicode ordering can put a vowel before shadda after NFC.
+  const nonCanonical = "فَعَل\u0651\u064e";
+  assert.equal(nonCanonical.normalize("NFC"), "فَعَل\u064e\u0651");
+  assert.equal(normalizePattern(nonCanonical), normalizePattern("فَعَلَّ"));
+  assert.equal(normalizePattern(nonCanonical), "فَعَلّ");
+  // Dagger alef is not a short vowel/tanwin and stays.
+  assert.equal(normalizePattern("فَعٰلَ"), "فَعٰل");
 });
 
 // ---- matching and metrics
@@ -379,7 +410,8 @@ test("patterns_client_MalformedResponses", async () => {
 test("patterns_client_RequestContractEncodesArabicAndSendsKeyHeader", async () => {
   let seen;
   const client = createClient({
-    baseUrl: "https://example.test/",
+    mode: "direct",
+    baseUrl: DEFAULT_BASE_URL + "/",
     apiKey: "KEY-123",
     fetchImpl: async (url, init) => {
       seen = { url, init };
@@ -388,8 +420,9 @@ test("patterns_client_RequestContractEncodesArabicAndSendsKeyHeader", async () =
   });
   const r = await client.requestPatterns("الحمد");
   assert.equal(r.outcome, "ok");
-  assert.equal(seen.url, "https://example.test/api/v1/external/public/pattern?query=%D8%A7%D9%84%D8%AD%D9%85%D8%AF");
+  assert.equal(seen.url, `${DEFAULT_BASE_URL}/api/v1/external/public/pattern?query=%D8%A7%D9%84%D8%AD%D9%85%D8%AF`);
   assert.equal(seen.init.method, "GET");
+  assert.equal(seen.init.redirect, "manual");
   assert.equal(seen.init.headers.apikey, "KEY-123");
   assert.equal(seen.init.headers.accept, "application/json");
   assert.equal(seen.init.headers["x-full"], undefined);
@@ -399,6 +432,7 @@ test("patterns_client_RequestContractEncodesArabicAndSendsKeyHeader", async () =
 test("patterns_client_ProxyModeSendsFullHeaderWithoutKey", async () => {
   let seen;
   const client = createClient({
+    mode: "proxy",
     baseUrl: "https://proxy.test",
     apiKey: null,
     fetchImpl: async (url, init) => {
@@ -409,6 +443,86 @@ test("patterns_client_ProxyModeSendsFullHeaderWithoutKey", async () => {
   await client.requestPatterns("الحمد");
   assert.equal(seen.init.headers.apikey, undefined);
   assert.equal(seen.init.headers["x-full"], "1");
+});
+
+test("patterns_client_RejectsConflictingConfigBeforeAnyRequest", async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls++;
+    return res(200, []);
+  };
+  assert.throws(
+    () => createClient({ baseUrl: "https://proxy.test", apiKey: "SECRET-KEY", fetchImpl }),
+    /custom base URL/,
+  );
+  assert.throws(
+    () => createClient({ mode: "proxy", baseUrl: "https://proxy.test", apiKey: "SECRET-KEY", fetchImpl }),
+    /must not receive an API key/,
+  );
+  assert.throws(
+    () => createClient({ mode: "direct", apiKey: null, fetchImpl }),
+    /requires an API key/,
+  );
+  assert.equal(calls, 0, "configuration error must happen before fetch");
+});
+
+test("patterns_config_SeparatesDirectAndProxyModes", () => {
+  assert.deepEqual(resolveClientConfig({ SIWAR_KEY: "KEY-123" }), {
+    mode: "direct",
+    baseUrl: DEFAULT_BASE_URL,
+    apiKey: "KEY-123",
+  });
+  assert.deepEqual(resolveClientConfig({ SIWAR_BASE_URL: "https://proxy.test" }), {
+    mode: "proxy",
+    baseUrl: "https://proxy.test",
+    apiKey: null,
+  });
+  assert.throws(
+    () => resolveClientConfig({ SIWAR_KEY: "TOP-SECRET-KEY", SIWAR_BASE_URL: "https://proxy.test" }),
+    (err) => /Conflicting configuration/.test(err.message) && !err.message.includes("TOP-SECRET-KEY"),
+  );
+  assert.throws(() => resolveClientConfig({}), /Set SIWAR_KEY/);
+});
+
+test("patterns_client_DirectModeDoesNotFollowRedirectsOrForwardKey", async () => {
+  const seen = [];
+  const client = createClient({
+    mode: "direct",
+    apiKey: "REDIRECT-SECRET-KEY",
+    maxRetries: 2,
+    fetchImpl: async (url, init) => {
+      seen.push({ url, init });
+      return new Response(null, { status: 302, headers: { location: "https://evil.test/steal" } });
+    },
+    sleep: async () => assert.fail("redirect must not be retried"),
+  });
+  const r = await client.requestPatterns("الحمد");
+  assert.equal(r.outcome, "api_error");
+  assert.equal(r.status, 302);
+  assert.equal(r.error, "http_error");
+  assert.equal(seen.length, 1, "redirect target must never receive the request");
+  assert.equal(seen[0].init.redirect, "manual");
+  assert.equal(seen[0].init.headers.apikey, "REDIRECT-SECRET-KEY");
+  assert.ok(!seen[0].url.includes("evil.test"));
+});
+
+test("patterns_cli_RejectsConflictingCredentialsBeforeRequest", async () => {
+  const run = promisify(execFile);
+  let err;
+  try {
+    await run(process.execPath, ["benchmark/run-patterns.mjs"], {
+      env: {
+        ...process.env,
+        SIWAR_KEY: "CLI-CONFLICT-SECRET",
+        SIWAR_BASE_URL: "http://127.0.0.1:9",
+      },
+    });
+  } catch (e) {
+    err = e;
+  }
+  assert.ok(err, "conflicting configuration must fail");
+  assert.match(err.stderr, /Conflicting configuration/);
+  assert.ok(!err.stderr.includes("CLI-CONFLICT-SECRET"));
 });
 
 test("patterns_credentialsNeverAppearInResultsOrReport", async () => {
@@ -691,6 +805,61 @@ test("builder_BuildDatasetCountsAndLicenseNote", () => {
   assert.equal(ds.entries[1].reference_patterns[0], "فَعَلَ");
 });
 
+test("builder_AlignmentVerificationAcceptsOrthographicDifferencesAndRejectsMismatches", () => {
+  assert.equal(alignmentKey("ٱلۡعَٰلَمِينَ"), alignmentKey("العالمين"));
+  assert.equal(classifyAlignment("العالمين", "ٱلۡعَٰلَمِينَ").kind, "normalized");
+  assert.equal(classifyAlignment("يئوده", "يَـُٔودُهُۥ").kind, "normalized");
+  assert.equal(classifyAlignment("آمنوا", "ءَامَنُواْ").kind, "normalized");
+
+  const absentDagger = classifyAlignment("الرحمن", "ٱلرَّحۡمَٰنِ");
+  assert.equal(absentDagger.ok, true);
+  assert.equal(absentDagger.kind, "orthographic");
+  assert.equal(absentDagger.rule, "dagger_alef_absent");
+  assert.equal(classifyAlignment("إله", "إِلَٰهَ").rule, "dagger_alef_absent");
+  assert.equal(classifyAlignment("وإلى", "وَإِلَىٰ").rule, "dagger_alef_absent");
+
+  const rasmWaw = classifyAlignment("الصلاة", "ٱلصَّلَوٰةَ");
+  assert.equal(rasmWaw.ok, true);
+  assert.equal(rasmWaw.kind, "orthographic");
+  assert.equal(rasmWaw.rule, "rasm_waw_for_alif");
+
+  const misaligned = classifyAlignment("مالك", "مَلِكِ");
+  assert.equal(misaligned.ok, false);
+  assert.match(misaligned.reason, /alignment mismatch/);
+  assert.equal(classifyAlignment("الحمد", "").ok, false);
+});
+
+test("builder_LocationCoverageRejectsMissingAndDuplicateLocations", () => {
+  const header = "surah_index,verse_index,word_index,tanzil_imlaay";
+  const valid = selectVerseRows(`${header}\n1,1,1,بسم\n1,1,2,الله\n`, ["1:1"]);
+  assert.deepEqual(validateLocationCoverage(valid, ["1:1"]), { checked: 2, verses: 1 });
+
+  const gap = selectVerseRows(`${header}\n1,1,1,بسم\n1,1,3,الله\n`, ["1:1"]);
+  assert.throws(() => validateLocationCoverage(gap, ["1:1"]), /Missing MAQAM location: 1:1:2/);
+
+  const duplicate = selectVerseRows(`${header}\n1,1,1,بسم\n1,1,1,بسم\n`, ["1:1"]);
+  assert.throws(() => validateLocationCoverage(duplicate, ["1:1"]), /Duplicate/);
+
+  const missingVerse = selectVerseRows(`${header}\n1,1,1,بسم\n`, ["1:1", "1:2"]);
+  assert.throws(() => validateLocationCoverage(missingVerse, ["1:1", "1:2"]), /Missing MAQAM locations for verse: 1:2/);
+});
+
+test("builder_BuildDatasetRejectsMisalignedWords", () => {
+  const bad = [{
+    loc: "1:1:1", surah: 1, ayah: 1, word_position: 1, word: "مالك", source_word_uthmani: "مَلِكِ", tags: [],
+  }];
+  assert.throws(() => buildGoldDataset(bad), /Misaligned reference word at 1:1:1/);
+
+  const ok = [{
+    loc: "1:1:1", surah: 1, ayah: 1, word_position: 1, word: "الصلاة", source_word_uthmani: "ٱلصَّلَوٰةَ", tags: [],
+  }];
+  const ds = buildGoldDataset(ok, { retrieved: "2026-12-21", droppedJoinedToken: 1 });
+  assert.equal(ds.meta.alignment.checked, 1);
+  assert.equal(ds.meta.alignment.orthographic_exceptions.length, 1);
+  assert.equal(ds.meta.alignment.orthographic_exceptions[0].rule, "rasm_waw_for_alif");
+  assert.equal(ds.meta.alignment.segmentation_exceptions[0].id, "61:2:1");
+});
+
 test("builder_CliEndToEndOfflineWithMockQuraniServer", async () => {
   const dir = mkdtempSync(join(tmpdir(), "patterns-builder-"));
   const csvPath = join(dir, "maqam.mini.csv");
@@ -733,6 +902,7 @@ test("builder_CliEndToEndOfflineWithMockQuraniServer", async () => {
         QURANI_BASE_URL: `http://127.0.0.1:${port}`,
         MAQAM_CSV_PATH: csvPath,
         GOLD_PATTERNS_OUT: outPath,
+        GOLD_VERSES: "1:1",
         QURANI_PACING_MS: "0",
         QURANI_MAX_RETRIES: "0",
       },

@@ -16,12 +16,14 @@ export const DEFAULT_MAX_RETRIES = 2;
 export const DEFAULT_RETRY_BASE_MS = 1000;
 export const DEFAULT_MAX_RETRY_WAIT_MS = 30_000;
 
-const TRAILING_VOWELS = /[\u064B-\u065F\u0670]+$/;
+const SHORT_VOWEL_OR_TANWIN = /[\u064B-\u0650]/;
+const COMBINING_MARK = /\p{M}/u;
 
 // Conservative comparison normalization. It keeps short vowels and shadda because
 // they distinguish patterns (فَعَل, فَعِل, فَعْل, فَعَّل are not the same pattern).
 // It only folded presentation variants: tatweel, zero-width marks, alef/hamza
-// variants, alef maqsura, whitespace, and a trailing case/indicative vowel.
+// variants, alef maqsura, whitespace, and final short vowels/tanwin. Shadda,
+// sukun, dagger alef and other significant marks are preserved.
 export function normalizePattern(value) {
   if (typeof value !== "string") return "";
   let s = value.normalize("NFC").trim();
@@ -32,7 +34,13 @@ export function normalizePattern(value) {
   s = s.replace(/ؤ/g, "و").replace(/ئ/g, "ي").replace(/ء/g, "ا");
   s = s.replace(/ى/g, "ي");
   s = s.replace(/\s+/g, " ");
-  s = s.replace(TRAILING_VOWELS, "");
+  // Remove short vowels/tanwin only from the final combining-mark cluster.
+  // NFC can order a vowel before shadda, so inspect the whole final cluster.
+  const chars = [...s];
+  let end = chars.length;
+  while (end > 0 && COMBINING_MARK.test(chars[end - 1])) end--;
+  const finalCluster = chars.slice(end).filter((ch) => !SHORT_VOWEL_OR_TANWIN.test(ch));
+  s = chars.slice(0, end).join("") + finalCluster.join("");
   return s.trim();
 }
 
@@ -93,9 +101,28 @@ function validateResponse(body) {
   return null;
 }
 
+// Resolve benchmark credentials and endpoint before any dataset read or request.
+// Direct key access and proxy mode are mutually exclusive.
+export function resolveClientConfig(env = process.env) {
+  const key = env.SIWAR_KEY || null;
+  const baseOverride = env.SIWAR_BASE_URL || null;
+  if (key && baseOverride) {
+    throw new Error("Conflicting configuration: set either SIWAR_KEY for direct Siwar access or SIWAR_BASE_URL for proxy mode, not both.");
+  }
+  if (!key && !baseOverride) {
+    throw new Error("Set SIWAR_KEY to call Siwar directly, or set SIWAR_BASE_URL to a key-injecting proxy.");
+  }
+  return key
+    ? { mode: "direct", baseUrl: DEFAULT_BASE_URL, apiKey: key }
+    : { mode: "proxy", baseUrl: baseOverride, apiKey: null };
+}
+
 // Build a bounded-retry client for one endpoint. Fetch, sleep and clock are injectable for tests.
+// Direct mode sends the API key only to the default Siwar origin and does not follow redirects.
+// Proxy mode never receives an API key and instead relies on the proxy to inject it.
 export function createClient({
-  baseUrl = DEFAULT_BASE_URL,
+  mode = null,
+  baseUrl = null,
   apiKey = null,
   fetchImpl = globalThis.fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -104,24 +131,44 @@ export function createClient({
   maxRetryWaitMs = DEFAULT_MAX_RETRY_WAIT_MS,
   sleep = defaultSleep,
   now = Date.now,
-  fullResponse = !apiKey,
+  fullResponse,
 } = {}) {
-  const base = String(baseUrl).replace(/\/+$/, "");
+  const effectiveMode = mode ?? (apiKey ? "direct" : "proxy");
+  if (effectiveMode !== "direct" && effectiveMode !== "proxy") {
+    throw new Error("Invalid client mode: use direct or proxy.");
+  }
+  const candidateBase = String(baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+  if (effectiveMode === "direct") {
+    if (!apiKey) throw new Error("Direct mode requires an API key.");
+    if (candidateBase !== DEFAULT_BASE_URL) {
+      throw new Error("Direct mode cannot use a custom base URL; use proxy mode without SIWAR_KEY.");
+    }
+  } else if (apiKey) {
+    throw new Error("Proxy mode must not receive an API key; use direct mode without SIWAR_BASE_URL.");
+  }
+  const base = candidateBase;
+  const followRedirects = effectiveMode !== "direct";
+  const sendFullHeader = fullResponse ?? (effectiveMode === "proxy");
 
   async function requestPatterns(query) {
     const url = `${base}${PATTERN_PATH}?query=${encodeURIComponent(query)}`;
     const headers = { accept: "application/json" };
-    if (apiKey) headers.apikey = apiKey;
+    if (effectiveMode === "direct") headers.apikey = apiKey;
     // The project proxy caps bodies at 1 MB and documents x-full: 1 to lift the cap.
-    // A direct Siwar call needs no such header; it is harmless if sent.
-    if (fullResponse) headers["x-full"] = "1";
+    // A direct Siwar call needs no such header.
+    if (sendFullHeader) headers["x-full"] = "1";
     let lastError = "request failed";
     let lastStatus = 0;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       let res;
       try {
-        res = await fetchImpl(url, { method: "GET", headers, signal: AbortSignal.timeout(timeoutMs) });
+        res = await fetchImpl(url, {
+          method: "GET",
+          headers,
+          signal: AbortSignal.timeout(timeoutMs),
+          redirect: followRedirects ? "follow" : "manual",
+        });
       } catch (err) {
         const timeout = err?.name === "TimeoutError" || err?.name === "AbortError";
         lastError = timeout ? "timeout" : "network_error";
@@ -349,6 +396,7 @@ export async function runBenchmark({
       word_text_source: dataset.meta?.word_text_source ?? null,
       derivation_rules: dataset.meta?.derivation_rules ?? {},
       dataset_notes: dataset.meta?.notes ?? [],
+      alignment: dataset.meta?.alignment ?? null,
       mode,
       environment: { node: process.version, ...environment },
       network_requests: networkCalls,
@@ -517,11 +565,25 @@ export function renderReport(results) {
   lines.push(`- Excluded entries (no applicable pattern): ${p.excluded_entries} (${Object.entries(p.excluded_by_class).map(([k, v]) => `${k}: ${v}`).join(", ") || "none"})`);
   lines.push(`- Comparable entries with ambiguous reference (more than one pattern): ${p.ambiguous_reference_entries}`);
   lines.push(`- Unique query words sent to Siwar: ${meta.unique_query_words ?? "n/a"} (${meta.network_requests ?? "n/a"} network requests; repeated words are cached)`);
+  if (meta.alignment) {
+    const al = meta.alignment;
+    lines.push(`- Alignment verification: ${al.checked} checked; missing locations: ${al.missing_locations}; duplicate locations: ${al.duplicate_locations}; misaligned locations: ${al.misaligned_locations}; documented orthographic exceptions: ${al.orthographic_exceptions.length}; segmentation exceptions: ${(al.segmentation_exceptions || []).length}`);
+  }
   lines.push("");
   lines.push("## 4. Methodology");
   lines.push("");
   lines.push(`- Endpoint: \`${endpoint}/api/v1/external/public/pattern?query=<word>\`.`);
-  lines.push("- Authentication: " + (authMode === "api_key_header" ? "`apikey` header supplied from `SIWAR_KEY` (value never written to results or logs)." : "no API key in the benchmark; requests go through the key-injecting Siwar proxy named above."));
+  lines.push("- Authentication: " + (authMode === "api_key_header" ? "`apikey` header supplied from `SIWAR_KEY` in direct mode only; the key is never written to results or logs." : "no API key in the benchmark; requests go through the key-injecting Siwar proxy named above."));
+  lines.push("- Credential safety: direct key mode and proxy mode are separate. Setting both `SIWAR_KEY` and `SIWAR_BASE_URL`, or sending an API key to a custom base URL, is rejected before any request. Direct mode does not follow redirects.");
+  if (meta.alignment?.orthographic_exceptions?.length) {
+    lines.push(`- Accepted orthographic alignment exceptions: ${meta.alignment.orthographic_exceptions.map((e) => `${e.id} (${e.word_uthmani || e.word}): ${String(e.reason).replace(/[.;]+$/, "")}`).join("; ")}.`);
+  }
+  if (meta.alignment?.segmentation_exceptions?.length) {
+    lines.push(`- Exceptional segmentation: ${meta.alignment.segmentation_exceptions.map((e) => `${e.id}: ${String(e.reason).replace(/[.;]+$/, "")}`).join("; ")}.`);
+  }
+  if (meta.alignment) {
+    lines.push("- MAQAM query words and Qurani.ai Uthmani words are checked at every location. Missing, duplicate or misaligned locations stop the local build. Only documented Uthmani/imla'i orthographic differences are accepted; they are recorded in local metadata.");
+  }
   lines.push("- The query word is the unvocalized imla'i word from the reference token. Entries without a comparable reference pattern are not queried.");
   lines.push("- Attached prefixes, suffixes, and the definite article are kept as written in the query word; the Uthmani source word is preserved separately in the local `gold-patterns.json`. Uthmani spelling is not sent to Siwar.");
   lines.push("- Every response is an array of `{ pattern, lemma, lexiconName }` objects as defined by Siwar's OpenAPI spec. Whitespace-only patterns are counted as blank and ignored for matching; duplicates are collapsed for comparison but counted.");
@@ -533,7 +595,7 @@ export function renderReport(results) {
   lines.push("## 5. Normalization and matching rules");
   lines.push("");
   lines.push("- **Exact agreement:** trimmed raw strings are equal, including all diacritics.");
-  lines.push("- **Normalized agreement (conservative):** Unicode NFC; trim; remove tatweel and zero-width marks; fold `أ إ آ ٱ ء` to `ا`, `ؤ` to `و`, `ئ` to `ي`, `ى` to `ي`; collapse repeated spaces; remove a trailing short vowel/tanwin mark. **Short vowels and shadda inside the pattern are preserved**, because `فَعَل`, `فَعِل`, `فَعْل` and `فَعَّل` are different patterns. Diacritics are not stripped wholesale.");
+  lines.push("- **Normalized agreement (conservative):** Unicode NFC; trim; remove tatweel and zero-width marks; fold `أ إ آ ٱ ء` to `ا`, `ؤ` to `و`, `ئ` to `ي`, `ى` to `ي`; collapse repeated spaces; remove final short vowel/tanwin marks from the final combining-mark cluster. **Shadda, sukun, dagger alef and other significant marks are preserved**, including when NFC reorders marks around shadda. Short vowels inside the pattern are preserved because `فَعَل`, `فَعِل`, `فَعْل` and `فَعَّل` are different patterns. Diacritics are not stripped wholesale.");
   lines.push("- **Skeleton diagnostic:** for mismatches only, a skeleton comparison drops all vocalization and expands shadda. It is descriptive only: a skeleton match can mean unvocalized output or a different vocalized pattern with the same consonants (for example فَعْل vs فِعْل). It never changes the agreement count.");
   lines.push("- Weak, hamzated, and geminated roots are compared as written. Alef/hamza folding only handles presentation variants; shadda is preserved so gemination (`فَعَّلَ`) is not collapsed into `فَعَلَ`.");
   lines.push("- **Multiple patterns:** agreement requires a match against at least one returned pattern. Multiple reference patterns are all kept; no single reference pattern is selected to improve agreement.");
@@ -543,6 +605,9 @@ export function renderReport(results) {
   lines.push("");
   lines.push(`- Node.js: ${meta.environment.node || "unknown"}`);
   lines.push(`- Endpoint base: \`${endpoint}\``);
+  if (meta.environment.recalculated_from_cache) {
+    lines.push(`- Recalculation note: ${meta.environment.recalculated_from_cache}`);
+  }
   lines.push("- Generate the local reference snapshot (not committed; needs network):");
   lines.push("");
   lines.push("```bash");
@@ -631,6 +696,7 @@ export function renderReport(results) {
   lines.push("- The query word is written unvocalized in imla'i orthography. Siwar's `pattern` endpoint searches lexicons and may return multiple lemmas and patterns for one surface word; agreement with at least one returned pattern is not the same as a disambiguated analysis of the verse context.");
   lines.push("- Siwar returns whitespace-only patterns for some lexicon entries. Those are counted and ignored for matching; this is a data-representation choice, documented here.");
   lines.push("- Some Siwar patterns include the definite article or omit vocalization. The conservative normalization does not strip `ال` or add missing vowels, so such representation differences remain mismatches by design.");
+  lines.push("- Reference alignment uses conservative orthographic normalization plus documented Uthmani/imla'i exceptions. Any other mismatch stops the local build instead of being silently accepted.");
   lines.push("- The benchmark reports live measurements only when the run type above says Live API run. Offline fixture runs are marked as not live and must not be cited as Siwar results.");
   lines.push("");
   lines.push("## 10. Conclusions and recommendations");
@@ -649,12 +715,7 @@ export function renderReport(results) {
 }
 
 async function main() {
-  const key = process.env.SIWAR_KEY || null;
-  const baseOverride = process.env.SIWAR_BASE_URL || null;
-  if (!key && !baseOverride) {
-    throw new Error("Set SIWAR_KEY to call Siwar directly, or set SIWAR_BASE_URL to a key-injecting proxy.");
-  }
-  const baseUrl = baseOverride || DEFAULT_BASE_URL;
+  const config = resolveClientConfig(process.env);
   const num = (name, fallback) => {
     const v = process.env[name];
     if (v === undefined || v === "") return fallback;
@@ -665,8 +726,9 @@ async function main() {
   const datasetPath = process.env.GOLD_PATTERNS || fileURLToPath(new URL("./.local/gold-patterns.json", import.meta.url));
   const dataset = JSON.parse(readFileSync(datasetPath, "utf8"));
   const client = createClient({
-    baseUrl,
-    apiKey: key,
+    mode: config.mode,
+    baseUrl: config.baseUrl,
+    apiKey: config.apiKey,
     timeoutMs: num("SIWAR_TIMEOUT_MS", DEFAULT_TIMEOUT_MS),
     maxRetries: num("SIWAR_MAX_RETRIES", DEFAULT_MAX_RETRIES),
     retryBaseMs: num("SIWAR_RETRY_BASE_MS", DEFAULT_RETRY_BASE_MS),
@@ -676,10 +738,10 @@ async function main() {
     dataset,
     client,
     pacingMs: num("SIWAR_PACING_MS", DEFAULT_PACING_MS),
-    mode: key ? "live-direct" : "live-proxy",
+    mode: config.mode === "direct" ? "live-direct" : "live-proxy",
     environment: {
-      endpoint: baseUrl,
-      auth_mode: key ? "api_key_header" : "proxy_injected_key",
+      endpoint: config.baseUrl,
+      auth_mode: config.mode === "direct" ? "api_key_header" : "proxy_injected_key",
     },
   });
   const resultsPath = process.env.PATTERN_RESULTS || fileURLToPath(new URL("./.local/pattern-results.json", import.meta.url));

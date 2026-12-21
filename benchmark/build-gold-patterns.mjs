@@ -4,7 +4,7 @@
 //
 // Usage: node benchmark/build-gold-patterns.mjs
 // Optional env: QURANI_BASE_URL, MAQAM_CSV_URL, MAQAM_CSV_PATH, GOLD_PATTERNS_OUT,
-//               QURANI_PACING_MS, QURANI_TIMEOUT_MS, QURANI_MAX_RETRIES
+//               GOLD_VERSES, QURANI_PACING_MS, QURANI_TIMEOUT_MS, QURANI_MAX_RETRIES
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,6 +14,145 @@ export const DEFAULT_QURANI_BASE_URL = "https://api.qurani.ai";
 export const DEFAULT_MAQAM_CSV_URL =
   "https://raw.githubusercontent.com/CAMeL-Lab/MAQAM-Quranic-Corpus/main/data/MAQAM%20Dataset.csv";
 export const JOINED_TOKEN_LOCATION = "61:2:1";
+
+// Alignment normalization is separate from pattern normalization. It removes
+// Uthmani recitation marks for comparison only, and never edits stored words.
+export function alignmentKey(value, { daggerAlef = "alif" } = {}) {
+  if (typeof value !== "string") return "";
+  let s = value.normalize("NFC").trim();
+  if (!s) return "";
+  s = s.replace(/[\u0640\u200B-\u200D\uFEFF]/g, "");
+  s = s.replace(/\u0670/g, daggerAlef === "remove" ? "" : "ا");
+  // Uthmani hamza above/below is written on a tatweel; map it to a hamza seat
+  // before general combining-mark removal.
+  s = s.replace(/[\u0654\u0655]/g, "ئ");
+  s = s.replace(/[\u06E5\u06E6]/g, "");
+  s = s.replace(/\p{M}/gu, "");
+  s = s.replace(/ءا/g, "ا");
+  s = s.replace(/[أإآٱء]/g, "ا");
+  s = s.replace(/ؤ/g, "و").replace(/ئ/g, "ي").replace(/ى/g, "ي");
+  s = s.replace(/ا+/g, "ا");
+  return s.replace(/\s+/g, " ").trim();
+}
+
+// Explicit legitimate Uthmani/imla'i orthographic pairs that need more than
+// mark removal and dagger-alef handling. Keys use alignmentKey with dagger
+// alef removed on the Uthmani side.
+export const ORTHOGRAPHIC_VARIANTS = [
+  {
+    queryKey: "الصلاة",
+    uthmaniKey: "الصلوة",
+    rule: "rasm_waw_for_alif",
+    reason: "Uthmani rasm writes waw where imla'i writes alif (الصلاة).",
+  },
+];
+
+export function classifyAlignment(queryWord, uthmaniWord) {
+  if (typeof queryWord !== "string" || !queryWord.trim()) return { ok: false, reason: "missing MAQAM query word" };
+  if (typeof uthmaniWord !== "string" || !uthmaniWord.trim()) return { ok: false, reason: "missing Qurani.ai Uthmani word" };
+  const query = alignmentKey(queryWord);
+  const withDaggerAlef = alignmentKey(uthmaniWord);
+  if (query === withDaggerAlef) return { ok: true, kind: "normalized" };
+  const withoutDaggerAlef = alignmentKey(uthmaniWord, { daggerAlef: "remove" });
+  if (query === withoutDaggerAlef) {
+    return {
+      ok: true,
+      kind: "orthographic",
+      rule: "dagger_alef_absent",
+      reason: "Uthmani dagger alef is not represented in the imla'i query word.",
+    };
+  }
+  const variant = ORTHOGRAPHIC_VARIANTS.find((v) => v.queryKey === query && v.uthmaniKey === withoutDaggerAlef);
+  if (variant) return { ok: true, kind: "orthographic", rule: variant.rule, reason: variant.reason };
+  return { ok: false, reason: `alignment mismatch: query key "${query}" vs Uthmani keys "${withDaggerAlef}" / "${withoutDaggerAlef}"` };
+}
+
+export function validateLocationCoverage(rows, verseSpecs = DEFAULT_VERSES) {
+  const errors = [];
+  const wanted = parseVerseSpecs(verseSpecs);
+  const byVerse = new Map();
+  const seen = new Map();
+  for (const row of rows) {
+    const verse = `${row.surah}:${row.ayah}`;
+    if (!wanted.has(verse)) errors.push(`Unexpected verse location: ${row.loc}`);
+    if (seen.has(row.loc)) errors.push(`Duplicate reference location: ${row.loc}`);
+    else seen.set(row.loc, row);
+    if (!byVerse.has(verse)) byVerse.set(verse, []);
+    byVerse.get(verse).push(row.word_position);
+  }
+  for (const verse of [...wanted].sort((a, b) => {
+    const [as, aa] = a.split(":").map(Number);
+    const [bs, ba] = b.split(":").map(Number);
+    return as - bs || aa - ba;
+  })) {
+    const positions = byVerse.get(verse);
+    if (!positions || positions.length === 0) {
+      errors.push(`Missing MAQAM locations for verse: ${verse}`);
+      continue;
+    }
+    const sorted = [...positions].sort((a, b) => a - b);
+    const max = sorted[sorted.length - 1];
+    for (let p = 1; p <= max; p++) {
+      if (!sorted.includes(p)) errors.push(`Missing MAQAM location: ${verse}:${p}`);
+    }
+    for (let i = 1; i < sorted.length; i++) {
+      if (sorted[i] === sorted[i - 1]) errors.push(`Duplicate MAQAM location: ${verse}:${sorted[i]}`);
+    }
+  }
+  if (errors.length) throw new Error(`Reference location validation failed: ${[...new Set(errors)].join("; ")}`);
+  return { checked: rows.length, verses: wanted.size };
+}
+
+export function validateAlignment(sourceWords) {
+  const errors = [];
+  const seen = new Set();
+  const orthographic = [];
+  for (const w of sourceWords) {
+    const loc = w?.loc ?? w?.id;
+    if (!w || typeof loc !== "string") {
+      errors.push("missing reference location");
+      continue;
+    }
+    if (seen.has(loc)) errors.push(`Duplicate reference location: ${loc}`);
+    seen.add(loc);
+    const result = classifyAlignment(w.word, w.source_word_uthmani);
+    if (!result.ok) {
+      errors.push(`Misaligned reference word at ${loc}: ${result.reason}`);
+    } else if (result.kind === "orthographic") {
+      orthographic.push({
+        id: loc,
+        word: w.word,
+        word_uthmani: w.source_word_uthmani,
+        rule: result.rule,
+        reason: result.reason,
+      });
+    }
+  }
+  if (errors.length) throw new Error(`Reference alignment validation failed: ${errors.join("; ")}`);
+  return {
+    checked: sourceWords.length,
+    missing_locations: 0,
+    duplicate_locations: 0,
+    misaligned_locations: 0,
+    orthographic_exceptions: orthographic,
+  };
+}
+
+export function buildAlignmentMetadata(sourceWords, { droppedJoinedToken = 0 } = {}) {
+  const alignment = validateAlignment(sourceWords);
+  return {
+    method:
+      "Every MAQAM imla'i query word is checked against the Qurani.ai Uthmani word at the same location after alignment normalization. Only documented Uthmani/imla'i orthographic differences are accepted; all other differences fail the build.",
+    ...alignment,
+    segmentation_exceptions: droppedJoinedToken > 0
+      ? [{
+          id: JOINED_TOKEN_LOCATION,
+          dropped: droppedJoinedToken,
+          reason: "MAQAM imla'i token joins two words and cannot be queried as one word; dropped before querying.",
+        }]
+      : [],
+  };
+}
 
 export function parseCsv(text) {
   const rows = [];
@@ -150,6 +289,7 @@ export function deriveReferenceEntry(sourceWord) {
 }
 
 export function buildGoldDataset(sourceWords, { retrieved, droppedJoinedToken = 0, verses = DEFAULT_VERSES } = {}) {
+  const alignment = buildAlignmentMetadata(sourceWords, { droppedJoinedToken });
   const entries = sourceWords.map(deriveReferenceEntry);
   const counts = {
     total: entries.length,
@@ -183,9 +323,11 @@ export function buildGoldDataset(sourceWords, { retrieved, droppedJoinedToken = 
           "Entries with no explicit pattern tag and not a verb have reference_patterns=[] and are outside the agreement denominator (particles, pronouns, proper names).",
         ambiguous: "If several distinct patterns qualify, all are kept in reference_patterns; a match with any of them counts as agreement.",
       },
+      alignment,
       notes: [
         "One token (61:2:1, Uthmani 'يَٰٓأَيُّهَا' / imla'i 'يا أيها') was dropped because its orthographic token joins two words and cannot be queried as one word.",
         "Source tags and source word forms are kept verbatim; no reference value was edited to improve agreement.",
+        "Alignment is verified at every location. Missing, duplicate or misaligned locations fail the build; accepted orthographic exceptions are recorded in meta.alignment.",
         "This file is generated locally and is gitignored because redistribution rights for the source annotations are not explicitly granted.",
       ],
     },
@@ -220,7 +362,7 @@ async function fetchQuraniWord(loc, { baseUrl, timeoutMs, maxRetries }) {
       const j = await res.json();
       const tags = j?.data?.morphology?.all_tags;
       const text = j?.data?.word?.text;
-      if (!Array.isArray(tags) || typeof text !== "string") throw new Error("unexpected morphology response");
+      if (!Array.isArray(tags) || typeof text !== "string" || !text.trim()) throw new Error("unexpected morphology response");
       return { text, tags: tags.map((t) => ({ category: t.category, code: t.code, meaning: t.meaning })) };
     } catch (err) {
       lastError = err?.message || "request failed";
@@ -243,7 +385,12 @@ async function main() {
   const csvText = csvPath
     ? readFileSync(csvPath, "utf8")
     : await fetchText(process.env.MAQAM_CSV_URL || DEFAULT_MAQAM_CSV_URL, 120_000);
-  const allWords = selectVerseRows(csvText);
+  const verses = process.env.GOLD_VERSES
+    ? process.env.GOLD_VERSES.split(",").map((s) => s.trim()).filter(Boolean)
+    : DEFAULT_VERSES;
+  if (!verses.length) throw new Error("GOLD_VERSES must contain at least one verse spec");
+  const allWords = selectVerseRows(csvText, verses);
+  validateLocationCoverage(allWords, verses);
   const words = allWords.filter((w) => w.loc !== JOINED_TOKEN_LOCATION);
   const dropped = allWords.length - words.length;
   const baseUrl = process.env.QURANI_BASE_URL || DEFAULT_QURANI_BASE_URL;
@@ -257,7 +404,7 @@ async function main() {
     const q = await fetchQuraniWord(w.loc, { baseUrl, timeoutMs, maxRetries });
     sourceWords.push({ ...w, source_word_uthmani: q.text, tags: q.tags });
   }
-  const dataset = buildGoldDataset(sourceWords, { droppedJoinedToken: dropped });
+  const dataset = buildGoldDataset(sourceWords, { droppedJoinedToken: dropped, verses });
   const outPath = process.env.GOLD_PATTERNS_OUT || fileURLToPath(new URL("./.local/gold-patterns.json", import.meta.url));
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, JSON.stringify(dataset, null, 2) + "\n");

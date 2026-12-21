@@ -29,11 +29,16 @@ The full reference snapshot is **not committed**. The official terms do not clea
 - Excluded entries (no applicable pattern): 71 (nominal: 39, other: 32)
 - Comparable entries with ambiguous reference (more than one pattern): 0
 - Unique query words sent to Siwar: 92 (92 network requests; repeated words are cached)
+- Alignment verification: 173 checked; missing locations: 0; duplicate locations: 0; misaligned locations: 0; documented orthographic exceptions: 5; segmentation exceptions: 1
 
 ## 4. Methodology
 
 - Endpoint: `https://siwar-explorer.itqan.dev/api/v1/external/public/pattern?query=<word>`.
 - Authentication: no API key in the benchmark; requests go through the key-injecting Siwar proxy named above.
+- Credential safety: direct key mode and proxy mode are separate. Setting both `SIWAR_KEY` and `SIWAR_BASE_URL`, or sending an API key to a custom base URL, is rejected before any request. Direct mode does not follow redirects.
+- Accepted orthographic alignment exceptions: 1:1:3 (ٱلرَّحۡمَٰنِ): Uthmani dagger alef is not represented in the imla'i query word; 1:3:1 (ٱلرَّحۡمَٰنِ): Uthmani dagger alef is not represented in the imla'i query word; 2:3:5 (ٱلصَّلَوٰةَ): Uthmani rasm writes waw where imla'i writes alif (الصلاة); 2:255:3 (إِلَٰهَ): Uthmani dagger alef is not represented in the imla'i query word; 94:8:1 (وَإِلَىٰ): Uthmani dagger alef is not represented in the imla'i query word.
+- Exceptional segmentation: 61:2:1: MAQAM imla'i token joins two words and cannot be queried as one word; dropped before querying.
+- MAQAM query words and Qurani.ai Uthmani words are checked at every location. Missing, duplicate or misaligned locations stop the local build. Only documented Uthmani/imla'i orthographic differences are accepted; they are recorded in local metadata.
 - The query word is the unvocalized imla'i word from the reference token. Entries without a comparable reference pattern are not queried.
 - Attached prefixes, suffixes, and the definite article are kept as written in the query word; the Uthmani source word is preserved separately in the local `gold-patterns.json`. Uthmani spelling is not sent to Siwar.
 - Every response is an array of `{ pattern, lemma, lexiconName }` objects as defined by Siwar's OpenAPI spec. Whitespace-only patterns are counted as blank and ignored for matching; duplicates are collapsed for comparison but counted.
@@ -45,7 +50,7 @@ The full reference snapshot is **not committed**. The official terms do not clea
 ## 5. Normalization and matching rules
 
 - **Exact agreement:** trimmed raw strings are equal, including all diacritics.
-- **Normalized agreement (conservative):** Unicode NFC; trim; remove tatweel and zero-width marks; fold `أ إ آ ٱ ء` to `ا`, `ؤ` to `و`, `ئ` to `ي`, `ى` to `ي`; collapse repeated spaces; remove a trailing short vowel/tanwin mark. **Short vowels and shadda inside the pattern are preserved**, because `فَعَل`, `فَعِل`, `فَعْل` and `فَعَّل` are different patterns. Diacritics are not stripped wholesale.
+- **Normalized agreement (conservative):** Unicode NFC; trim; remove tatweel and zero-width marks; fold `أ إ آ ٱ ء` to `ا`, `ؤ` to `و`, `ئ` to `ي`, `ى` to `ي`; collapse repeated spaces; remove final short vowel/tanwin marks from the final combining-mark cluster. **Shadda, sukun, dagger alef and other significant marks are preserved**, including when NFC reorders marks around shadda. Short vowels inside the pattern are preserved because `فَعَل`, `فَعِل`, `فَعْل` and `فَعَّل` are different patterns. Diacritics are not stripped wholesale.
 - **Skeleton diagnostic:** for mismatches only, a skeleton comparison drops all vocalization and expands shadda. It is descriptive only: a skeleton match can mean unvocalized output or a different vocalized pattern with the same consonants (for example فَعْل vs فِعْل). It never changes the agreement count.
 - Weak, hamzated, and geminated roots are compared as written. Alef/hamza folding only handles presentation variants; shadda is preserved so gemination (`فَعَّلَ`) is not collapsed into `فَعَلَ`.
 - **Multiple patterns:** agreement requires a match against at least one returned pattern. Multiple reference patterns are all kept; no single reference pattern is selected to improve agreement.
@@ -55,6 +60,7 @@ The full reference snapshot is **not committed**. The official terms do not clea
 
 - Node.js: v24.22.2
 - Endpoint base: `https://siwar-explorer.itqan.dev`
+- Recalculation note: metrics recalculated from cached live-proxy response rows after the normalization correction; no new SIWAR requests were made.
 - Generate the local reference snapshot (not committed; needs network):
 
 ```bash
@@ -144,6 +150,7 @@ Pattern values are omitted from the committed report because redistribution righ
 - The query word is written unvocalized in imla'i orthography. Siwar's `pattern` endpoint searches lexicons and may return multiple lemmas and patterns for one surface word; agreement with at least one returned pattern is not the same as a disambiguated analysis of the verse context.
 - Siwar returns whitespace-only patterns for some lexicon entries. Those are counted and ignored for matching; this is a data-representation choice, documented here.
 - Some Siwar patterns include the definite article or omit vocalization. The conservative normalization does not strip `ال` or add missing vowels, so such representation differences remain mismatches by design.
+- Reference alignment uses conservative orthographic normalization plus documented Uthmani/imla'i exceptions. Any other mismatch stops the local build instead of being silently accepted.
 - The benchmark reports live measurements only when the run type above says Live API run. Offline fixture runs are marked as not live and must not be cited as Siwar results.
 
 ## 10. Conclusions and recommendations
