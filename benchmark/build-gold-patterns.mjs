@@ -479,10 +479,42 @@ export function deriveReferenceEntry(sourceWord) {
 
 export function buildGoldDataset(
   sourceWords,
-  { retrieved, droppedJoinedToken = 0, verses = DEFAULT_VERSES, sourceBaseUrl = DEFAULT_QURANI_BASE_URL, sourceKind = null } = {},
+  {
+    retrieved,
+    droppedJoinedToken = 0,
+    verses = DEFAULT_VERSES,
+    sourceBaseUrl = DEFAULT_QURANI_BASE_URL,
+    sourceKind = null,
+    expectedCounts = null,
+    resolvedExpectedCounts = null,
+  } = {},
 ) {
   const source = classifyReferenceSource(sourceBaseUrl, { sourceKind });
   const alignment = buildAlignmentMetadata(sourceWords, { droppedJoinedToken });
+  const suppliedCounts =
+    expectedCounts instanceof Map ? Object.fromEntries(expectedCounts) : validateCountMap(expectedCounts || {});
+  const resolvedMap =
+    resolvedExpectedCounts instanceof Map
+      ? resolvedExpectedCounts
+      : resolvedExpectedCounts && typeof resolvedExpectedCounts === "object"
+        ? new Map(Object.entries(validateCountMap(resolvedExpectedCounts)))
+        : resolveExpectedCounts(verses, expectedCounts);
+  const expectedVerseWordCounts = {};
+  const expectedVerseWordCountSources = {};
+  for (const verse of parseVerseSpecs(verses)) {
+    const value = resolvedMap.get(verse);
+    if (!Number.isInteger(value) || value < 1) {
+      throw new Error(`Resolved expected word count missing for verse: ${verse}`);
+    }
+    expectedVerseWordCounts[verse] = value;
+    if (Object.prototype.hasOwnProperty.call(suppliedCounts, verse)) {
+      const documented = EXPECTED_VERSE_WORD_COUNTS[verse];
+      expectedVerseWordCountSources[verse] =
+        Number.isInteger(documented) && documented !== value ? "override" : "supplied";
+    } else {
+      expectedVerseWordCountSources[verse] = "documented_default";
+    }
+  }
   const entries = sourceWords.map(deriveReferenceEntry);
   const counts = {
     total: entries.length,
@@ -504,7 +536,8 @@ export function buildGoldDataset(
       license_url: source.license_url,
       license_notes: source.license_notes,
       attribution: source.attribution,
-      expected_verse_word_counts: EXPECTED_VERSE_WORD_COUNTS,
+      expected_verse_word_counts: expectedVerseWordCounts,
+      expected_verse_word_count_sources: expectedVerseWordCountSources,
       expected_verse_word_count_source: EXPECTED_VERSE_WORD_COUNT_SOURCE,
       retrieved: retrieved || new Date().toISOString().slice(0, 10),
       verses,
@@ -595,8 +628,16 @@ export async function fetchQuraniWord(
     let j;
     try {
       j = await res.json();
-    } catch {
-      throw new Error(`Reference source ${loc}: invalid JSON response`);
+    } catch (err) {
+      const syntax = err instanceof SyntaxError || err?.name === "SyntaxError";
+      if (syntax) throw new Error(`Reference source ${loc}: invalid JSON response`);
+      const timeout = err?.name === "TimeoutError" || err?.name === "AbortError";
+      lastError = timeout ? "timeout" : err?.message || "network_error";
+      if (attempt < maxRetries) {
+        await sleepImpl(Math.min(maxRetryWaitMs, retryBaseMs * 2 ** attempt));
+        continue;
+      }
+      throw new Error(`Reference source ${loc}: ${lastError}`);
     }
     const tags = j?.data?.morphology?.all_tags;
     const text = j?.data?.word?.text;
@@ -622,7 +663,7 @@ async function main() {
   if (!verses.length) throw new Error("GOLD_VERSES must contain at least one verse spec");
   // Validate selection and expected counts before any network request or output write.
   const expectedCounts = parseExpectedCounts(process.env.GOLD_EXPECTED_COUNTS || null);
-  resolveExpectedCounts(verses, expectedCounts);
+  const resolvedExpectedCounts = resolveExpectedCounts(verses, expectedCounts);
   const baseUrl = process.env.QURANI_BASE_URL || DEFAULT_QURANI_BASE_URL;
   const sourceKind = process.env.QURANI_SOURCE_KIND || null;
   const source = classifyReferenceSource(baseUrl, { sourceKind });
@@ -653,6 +694,8 @@ async function main() {
     verses,
     sourceBaseUrl: baseUrl,
     sourceKind,
+    expectedCounts,
+    resolvedExpectedCounts,
   });
   const outPath = process.env.GOLD_PATTERNS_OUT || fileURLToPath(new URL("./.local/gold-patterns.json", import.meta.url));
   mkdirSync(dirname(outPath), { recursive: true });

@@ -21,7 +21,7 @@ Measure how often the Siwar API endpoint `GET /api/v1/external/public/pattern` r
 
 The reference is a small, traceable excerpt of Qurani.ai word-level morphology annotations. Qurani.ai is published under the Misraj Non-Commercial License (NCL); the repository MIT licence does not replace that data licence. Qurani.ai exposes an explicit `وزن الكلمة` tag for many nominals and a `فN` verb-form tag for verbs. Verb patterns are derived from the verb-form tag using the rules in `benchmark/.local/gold-patterns.json`; nominal patterns are taken verbatim from the `وزن الكلمة` tag. No reference annotation was edited or invented.
 
-The full reference snapshot is **not committed**. The official terms do not clearly grant redistribution rights for API annotations or responses, so `benchmark/build-gold-patterns.mjs` regenerates the reference locally into `benchmark/.local/` (gitignored). This report lists mismatch locations only; pattern values are omitted and can be inspected by running the local benchmark.
+The full reference snapshot is **not committed**. The official terms do not clearly grant redistribution rights for API annotations or responses, so `benchmark/build-gold-patterns.mjs` regenerates the reference locally into `benchmark/.local/` (gitignored). This report lists mismatch locations only. Pattern values are omitted; the normal CLI does not print or persist individual returned patterns and writes only aggregate metrics and non-reconstructable diagnostics.
 
 ## 3. Dataset composition
 
@@ -139,7 +139,7 @@ Verbal reference patterns are derived from Qurani.ai verb-form tags (canonical f
 
 ## 8. Representative mismatches
 
-Pattern values are omitted from the committed report because redistribution rights for the source annotations and Siwar responses are not confirmed. Current code does not retain returned Siwar response values. Generate the local reference and run the benchmark to inspect patterns for each location in memory.
+Pattern values are omitted from the committed report because redistribution rights for the source annotations and Siwar responses are not confirmed. Current code does not retain returned Siwar response values, and the normal CLI does not print or persist individual returned patterns; it writes only aggregate metrics and non-reconstructable diagnostics.
 
 | Word | Ayah | Reference location | Outcome | Explanation |
 |---|---|---|---|---|

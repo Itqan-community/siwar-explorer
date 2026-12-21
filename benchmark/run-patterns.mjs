@@ -247,18 +247,18 @@ export function createFixtureClient(fixture, { defaultStatus = 404 } = {}) {
   return {
     async requestPatterns(query) {
       const entry = responses[query];
-      if (!entry) return { outcome: "api_error", status: defaultStatus, error: "http_error", attempts: 1 };
+      if (!entry) return { outcome: "api_error", status: defaultStatus, error: "http_error", attempts: 0 };
       const status = entry.status ?? 200;
       if (status === 401 || status === 403) {
         const err = new AuthError(status);
-        err.attempts = 1;
+        err.attempts = 0;
         throw err;
       }
-      if (status < 200 || status >= 300) return { outcome: "api_error", status, error: "fixture_error", attempts: 1 };
-      if (entry.body === undefined) return { outcome: "malformed", status, error: "invalid_json", attempts: 1 };
+      if (status < 200 || status >= 300) return { outcome: "api_error", status, error: "fixture_error", attempts: 0 };
+      if (entry.body === undefined) return { outcome: "malformed", status, error: "invalid_json", attempts: 0 };
       const problem = validateResponse(entry.body);
-      if (problem) return { outcome: "malformed", status, error: problem, attempts: 1 };
-      return { outcome: "ok", status, items: entry.body, attempts: 1 };
+      if (problem) return { outcome: "malformed", status, error: problem, attempts: 0 };
+      return { outcome: "ok", status, items: entry.body, attempts: 0 };
     },
   };
 }
@@ -661,11 +661,11 @@ export function renderReport(results) {
   if (officialReference) {
     lines.push("The reference is a small, traceable excerpt of Qurani.ai word-level morphology annotations. Qurani.ai is published under the Misraj Non-Commercial License (NCL); the repository MIT licence does not replace that data licence. Qurani.ai exposes an explicit `وزن الكلمة` tag for many nominals and a `فN` verb-form tag for verbs. Verb patterns are derived from the verb-form tag using the rules in `benchmark/.local/gold-patterns.json`; nominal patterns are taken verbatim from the `وزن الكلمة` tag. No reference annotation was edited or invented.");
     lines.push("");
-    lines.push("The full reference snapshot is **not committed**. The official terms do not clearly grant redistribution rights for API annotations or responses, so `benchmark/build-gold-patterns.mjs` regenerates the reference locally into `benchmark/.local/` (gitignored). This report lists mismatch locations only; pattern values are omitted and can be inspected by running the local benchmark.");
+    lines.push("The full reference snapshot is **not committed**. The official terms do not clearly grant redistribution rights for API annotations or responses, so `benchmark/build-gold-patterns.mjs` regenerates the reference locally into `benchmark/.local/` (gitignored). This report lists mismatch locations only. Pattern values are omitted; the normal CLI does not print or persist individual returned patterns and writes only aggregate metrics and non-reconstructable diagnostics.");
   } else {
     lines.push("This report used a non-official reference source. Its annotations are not attributed to the official Qurani.ai / Misraj AI API, and their licence or redistribution terms were not verified. Do not cite this run as official Qurani.ai data.");
     lines.push("");
-    lines.push("The full reference snapshot is **not committed**. The operator regenerates the reference locally with `benchmark/build-gold-patterns.mjs`, and this report lists mismatch locations only. Pattern values are omitted and can be inspected by running the local benchmark.");
+    lines.push("The full reference snapshot is **not committed**. The operator regenerates the reference locally with `benchmark/build-gold-patterns.mjs`, and this report lists mismatch locations only. Pattern values are omitted; the normal CLI does not print or persist individual returned patterns and writes only aggregate metrics and non-reconstructable diagnostics.");
   }
   lines.push("");
   lines.push("## 3. Dataset composition");
@@ -793,7 +793,7 @@ export function renderReport(results) {
   lines.push("");
   lines.push("## 8. Representative mismatches");
   lines.push("");
-  lines.push("Pattern values are omitted from the committed report because redistribution rights for the source annotations and Siwar responses are not confirmed. Generate the local reference and run the benchmark to inspect the exact patterns for each location.");
+  lines.push("Pattern values are omitted from the committed report because redistribution rights for the source annotations and Siwar responses are not confirmed. Current code does not retain returned Siwar response values, and the normal CLI does not print or persist individual returned patterns; it writes only aggregate metrics and non-reconstructable diagnostics.");
   lines.push("");
   if (!mismatchRows.length) {
     lines.push("No mismatches to report.");

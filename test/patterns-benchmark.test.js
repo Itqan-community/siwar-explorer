@@ -604,10 +604,52 @@ test("patterns_fixtureClient_OfflineRunAndDeterministicReport", async () => {
   assert.equal(byId["1:2:1"].word, "الحمد");
   assert.equal(byId["1:2:1"].reference_pattern_count, 1);
   assert.equal(byId["1:2:1"].reference_patterns, undefined);
+  assert.equal(r1.meta.network_requests, 0, "offline fixture run must report zero HTTP requests");
+  assert.equal(r1.meta.unique_query_words, 4);
   assert.ok(!JSON.stringify(r1).includes("فَعْل"), "reference and returned pattern values must not persist");
   assert.ok(rep1.includes("العالمين"));
   assert.ok(rep1.includes("| 1:2:4 | mismatch |"));
   assert.ok(rep1.includes("Pattern values are omitted"));
+});
+
+test("patterns_fixtureClient_ZeroHttpAttemptsForAllResponseBranches", async () => {
+  const client = createFixtureClient({
+    responses: {
+      ok: { status: 200, body: [] },
+      http: { status: 500, body: [] },
+      invalid: { status: 200 },
+      malformed: { status: 200, body: { not: "array" } },
+      auth: { status: 401, body: [] },
+    },
+  });
+  for (const query of ["ok", "http", "invalid", "malformed"]) {
+    const response = await client.requestPatterns(query);
+    assert.equal(response.attempts, 0, `${query} branch must report zero HTTP attempts`);
+  }
+  const missing = await client.requestPatterns("missing");
+  assert.equal(missing.outcome, "api_error");
+  assert.equal(missing.attempts, 0, "missing fixture entry must report zero HTTP attempts");
+  await assert.rejects(
+    () => client.requestPatterns("auth"),
+    (err) => err instanceof AuthError && err.attempts === 0,
+  );
+
+  const r = await runBenchmark({
+    dataset: dataset([
+      entry("1:1:1", "ok", ["فَعْل"]),
+      entry("1:1:2", "ok", ["فَعْل"]),
+      entry("1:1:3", "missing", ["فَعْل"]),
+      entry("1:1:4", "malformed", ["فَعْل"]),
+    ]),
+    client,
+    pacingMs: 0,
+    mode: "fixture",
+    environment: { endpoint: "fixture", auth_mode: "none" },
+  });
+  assert.equal(r.meta.network_requests, 0, "offline fixture run must report zero HTTP attempts");
+  assert.equal(r.meta.unique_query_words, 3, "unique grouped query words stay independent");
+  assert.equal(r.metrics.api.api_failures, 1);
+  assert.equal(r.metrics.api.malformed_responses, 1);
 });
 
 test("patterns_fixtureClient_MissingAndMalformedResponses", async () => {
@@ -952,6 +994,8 @@ test("builder_CliEndToEndOfflineWithMockQuraniServerAndMockedProvenance", async 
     assert.equal(ds.entries[0].source_word_uthmani, "ٱلرَّحۡمَٰنِ");
     assert.deepEqual(ds.entries[1].reference_patterns, []);
     assert.equal(ds.entries[1].grammatical_class, "nominal");
+    assert.deepEqual(ds.meta.expected_verse_word_counts, { "1:3": 2 });
+    assert.deepEqual(ds.meta.expected_verse_word_count_sources, { "1:3": "documented_default" });
     assert.equal(ds.meta.source_kind, "mocked");
     assert.equal(ds.meta.official_reference, false);
     assert.match(ds.meta.reference_source, /Mocked morphology endpoint/);
@@ -1350,4 +1394,146 @@ test("builder_FetchQuraniWordRetriesOnlyTransientAndRespectsRetryAfter", async (
   );
   assert.equal(exhaustedCalls, 3, "initial attempt plus two retries");
   assert.deepEqual(exhaustedSleeps, [500, 1000]);
+});
+
+test("builder_BuildDatasetRecordsResolvedExpectedCountProvenance", () => {
+  const wordAt = (loc) => {
+    const [s, a, p] = loc.split(":").map(Number);
+    return { loc, surah: s, ayah: a, word_position: p, word: "و", source_word_uthmani: "وَ", tags: [] };
+  };
+
+  const customSupplied = { "3:4": 5 };
+  const custom = buildGoldDataset([wordAt("3:4:1")], {
+    retrieved: "2026-12-21",
+    verses: ["3:4"],
+    expectedCounts: customSupplied,
+    resolvedExpectedCounts: resolveExpectedCounts(["3:4"], customSupplied),
+  });
+  assert.deepEqual(custom.meta.expected_verse_word_counts, { "3:4": 5 });
+  assert.deepEqual(custom.meta.expected_verse_word_count_sources, { "3:4": "supplied" });
+
+  const override = { "1:3": 7 };
+  const overridden = buildGoldDataset([wordAt("1:3:1")], {
+    retrieved: "2026-12-21",
+    verses: ["1:3"],
+    expectedCounts: override,
+    resolvedExpectedCounts: resolveExpectedCounts(["1:3"], override),
+  });
+  assert.deepEqual(overridden.meta.expected_verse_word_counts, { "1:3": 7 });
+  assert.deepEqual(overridden.meta.expected_verse_word_count_sources, { "1:3": "override" });
+
+  const mixedSupplied = { "3:4": 5 };
+  const mixed = buildGoldDataset([wordAt("1:3:1"), wordAt("3:4:1")], {
+    retrieved: "2026-12-21",
+    verses: ["1:3", "3:4"],
+    expectedCounts: mixedSupplied,
+    resolvedExpectedCounts: resolveExpectedCounts(["1:3", "3:4"], mixedSupplied),
+  });
+  assert.deepEqual(mixed.meta.expected_verse_word_counts, { "1:3": 2, "3:4": 5 });
+  assert.deepEqual(mixed.meta.expected_verse_word_count_sources, {
+    "1:3": "documented_default",
+    "3:4": "supplied",
+  });
+
+  const sameAsDefault = { "1:3": 2 };
+  const equal = buildGoldDataset([wordAt("1:3:1")], {
+    retrieved: "2026-12-21",
+    verses: ["1:3"],
+    expectedCounts: sameAsDefault,
+    resolvedExpectedCounts: resolveExpectedCounts(["1:3"], sameAsDefault),
+  });
+  assert.deepEqual(equal.meta.expected_verse_word_count_sources, { "1:3": "supplied" });
+});
+
+test("builder_FetchQuraniWordRetriesTransientBodyReadsAndNotSyntaxErrors", async () => {
+  const okBody = {
+    data: {
+      word: { text: "بِسْمِ" },
+      morphology: { all_tags: [{ category: "Asma", code: "سم", meaning: "noun" }] },
+    },
+  };
+  const failedBody = (error) => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    json: async () => {
+      throw error;
+    },
+  });
+
+  for (const [name, error] of [
+    ["network", new TypeError("body stream failed")],
+    ["timeout", new DOMException("timed out", "TimeoutError")],
+  ]) {
+    let calls = 0;
+    const sleeps = [];
+    const result = await fetchQuraniWord("1:1:1", {
+      baseUrl: "https://test.example",
+      fetchImpl: async () => {
+        calls++;
+        return calls === 1 ? failedBody(error) : res(200, okBody);
+      },
+      maxRetries: 2,
+      retryBaseMs: 25,
+      sleepImpl: async (ms) => sleeps.push(ms),
+    });
+    assert.equal(result.text, "بِسْمِ", name);
+    assert.equal(calls, 2, name);
+    assert.deepEqual(sleeps, [25], name);
+  }
+
+  let exhaustedCalls = 0;
+  const exhaustedSleeps = [];
+  await assert.rejects(
+    () =>
+      fetchQuraniWord("1:1:1", {
+        baseUrl: "https://test.example",
+        fetchImpl: async () => {
+          exhaustedCalls++;
+          return failedBody(new TypeError("body stream failed"));
+        },
+        maxRetries: 2,
+        retryBaseMs: 25,
+        sleepImpl: async (ms) => exhaustedSleeps.push(ms),
+      }),
+    /body stream failed/,
+  );
+  assert.equal(exhaustedCalls, 3, "initial attempt plus two retries");
+  assert.deepEqual(exhaustedSleeps, [25, 50]);
+
+  let syntaxCalls = 0;
+  await assert.rejects(
+    () =>
+      fetchQuraniWord("1:1:1", {
+        baseUrl: "https://test.example",
+        fetchImpl: async () => {
+          syntaxCalls++;
+          return res(200, "{broken");
+        },
+        maxRetries: 2,
+        sleepImpl: async () => assert.fail("JSON syntax errors must not be retried"),
+      }),
+    /invalid JSON response/,
+  );
+  assert.equal(syntaxCalls, 1);
+});
+
+test("patterns_reports_DoNotClaimIndividualPatternInspection", async () => {
+  const client = createFixtureClient(fixture);
+  const r = await runBenchmark({
+    dataset: dataset([entry("1:2:4", "العالمين", ["فَاعِل"])]),
+    client,
+    pacingMs: 0,
+    mode: "fixture",
+    environment: { endpoint: "fixture", auth_mode: "none" },
+  });
+  const report = renderReport(r);
+  const committed = readFileSync(new URL("../benchmark/PATTERNS-REPORT.md", import.meta.url), "utf8");
+  const phrase = "the normal CLI does not print or persist individual returned patterns";
+  for (const text of [report, committed]) {
+    assert.ok(text.includes(phrase));
+    assert.ok(!/can be inspected by running/i.test(text));
+    assert.ok(!/inspect the exact patterns for each location/i.test(text));
+    assert.ok(!/run the benchmark to inspect/i.test(text));
+  }
 });
