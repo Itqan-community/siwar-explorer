@@ -17,13 +17,20 @@ import {
   renderReport,
   resolveClientConfig,
   runBenchmark,
+  sanitizeEndpointUrl,
 } from "../benchmark/run-patterns.mjs";
 import {
+  EXPECTED_VERSE_WORD_COUNTS,
   alignmentKey,
   buildGoldDataset,
   classifyAlignment,
+  classifyReferenceSource,
   deriveReferenceEntry,
+  fetchQuraniWord,
   parseCsv,
+  parseExpectedCounts,
+  parseVerseSpecs,
+  resolveExpectedCounts,
   selectVerseRows,
   validateLocationCoverage,
   verbPatternFromTag,
@@ -70,9 +77,9 @@ function fakeClient(map) {
     async requestPatterns(query) {
       calls.push(query);
       const r = map[query];
-      if (!r) return { outcome: "api_error", status: 404, error: "http_error" };
-      if (r.outcome === "malformed" || r.outcome === "api_error") return r;
-      return { outcome: "ok", status: 200, items: Array.isArray(r) ? r : r.body };
+      if (!r) return { outcome: "api_error", status: 404, error: "http_error", attempts: 1 };
+      if (r.outcome === "malformed" || r.outcome === "api_error") return { attempts: 1, ...r };
+      return { outcome: "ok", status: 200, items: Array.isArray(r) ? r : r.body, attempts: 1 };
     },
   };
 }
@@ -198,7 +205,7 @@ test("patterns_run_AmbiguousReferenceAnyPatternCounts", async () => {
   });
   assert.equal(r.metrics.population.ambiguous_reference_entries, 1);
   assert.equal(r.rows[0].outcome, "matched_exact");
-  assert.equal(r.rows[0].siwar.matched_pattern, "فِعْل");
+  assert.equal(r.rows[0].siwar.distinct_pattern_count, 1);
 });
 
 test("patterns_run_MultipleReturnedAndDuplicatesAndBlank", async () => {
@@ -211,12 +218,14 @@ test("patterns_run_MultipleReturnedAndDuplicatesAndBlank", async () => {
     client,
   });
   const s = r.rows[0].siwar;
-  assert.deepEqual(s.returned_patterns, ["فَعْل", "فَعِلَ", "فُعِلَ"]);
+  assert.equal(s.raw_result_count, 6);
   assert.equal(s.blank_pattern_count, 2);
   assert.equal(s.duplicate_count, 1);
   assert.equal(s.distinct_pattern_count, 3);
   assert.equal(s.ambiguous, true);
   assert.equal(r.rows[0].outcome, "matched_exact");
+  assert.equal(s.returned_patterns, undefined, "returned patterns must not be persisted");
+  assert.equal(s.distinct_patterns, undefined, "candidate sets must not be persisted");
   assert.equal(r.metrics.api.ambiguous_results, 1);
   assert.equal(r.rows[1].outcome, "empty");
   assert.equal(r.rows[1].siwar.blank_pattern_count, 2);
@@ -593,7 +602,9 @@ test("patterns_fixtureClient_OfflineRunAndDeterministicReport", async () => {
   assert.equal(byId["2:255:2"].outcome, "empty");
   assert.equal(byId["1:1:2"].outcome, "excluded");
   assert.equal(byId["1:2:1"].word, "الحمد");
-  assert.equal(byId["1:2:1"].reference_patterns[0], "فَعْل");
+  assert.equal(byId["1:2:1"].reference_pattern_count, 1);
+  assert.equal(byId["1:2:1"].reference_patterns, undefined);
+  assert.ok(!JSON.stringify(r1).includes("فَعْل"), "reference and returned pattern values must not persist");
   assert.ok(rep1.includes("العالمين"));
   assert.ok(rep1.includes("| 1:2:4 | mismatch |"));
   assert.ok(rep1.includes("Pattern values are omitted"));
@@ -646,19 +657,24 @@ test("patterns_report_DeterministicAndLiveFlagged", async () => {
   assert.ok(!rep.includes("Siwar distinct patterns"));
 });
 
-test("patterns_unicodeValuesPreservedInResults", async () => {
+test("patterns_unicodeValuesPreservedInResultsWithoutSiwarResponseRetention", async () => {
   const word = "الْمُسْتَقِيم";
-  const pattern = "مُسْتَفْعِل";
+  const refPattern = "مُسْتَفْعِل";
+  const returnedPattern = "مُسْتَفْعَل";
+  const lemma = "LEMMA-SHOULD-NOT-PERSIST";
   const r = await runBenchmark({
-    dataset: dataset([entry("1:6:3", word, [pattern])]),
-    client: fakeClient({ [word]: items(pattern) }),
+    dataset: dataset([entry("1:6:3", word, [refPattern])]),
+    client: fakeClient({ [word]: [{ pattern: returnedPattern, lemma, lexiconName: "lex-secret" }] }),
   });
   const serial = JSON.stringify(r);
-  assert.ok(serial.includes(word));
-  assert.ok(serial.includes(pattern));
+  assert.ok(serial.includes(word), "reference word must keep Unicode characters");
   assert.equal(r.rows[0].word, word);
-  assert.equal(r.rows[0].reference_patterns[0], pattern);
-  assert.equal(r.rows[0].siwar.matched_pattern, pattern);
+  assert.equal(r.rows[0].response_retention, undefined);
+  assert.ok(!serial.includes(returnedPattern), "returned pattern must not persist");
+  assert.ok(!serial.includes(lemma), "returned lemma must not persist");
+  assert.ok(!serial.includes("lex-secret"), "lexicon response value must not persist");
+  assert.ok(!serial.includes(refPattern), "reference pattern value must not persist in results");
+  assert.match(r.meta.response_retention, /memory only/);
 });
 
 test("patterns_run_InvalidInputsThrow", async () => {
@@ -829,19 +845,41 @@ test("builder_AlignmentVerificationAcceptsOrthographicDifferencesAndRejectsMisma
   assert.equal(classifyAlignment("الحمد", "").ok, false);
 });
 
-test("builder_LocationCoverageRejectsMissingAndDuplicateLocations", () => {
+test("builder_LocationCoverageRejectsMissingFirstMiddleFinalDuplicateAndUnexpectedPositions", () => {
   const header = "surah_index,verse_index,word_index,tanzil_imlaay";
-  const valid = selectVerseRows(`${header}\n1,1,1,بسم\n1,1,2,الله\n`, ["1:1"]);
-  assert.deepEqual(validateLocationCoverage(valid, ["1:1"]), { checked: 2, verses: 1 });
+  const csvFor = (positions) =>
+    `${header}\n${positions.map((p) => `1,1,${p},word${p}`).join("\n")}\n`;
+  const valid = selectVerseRows(csvFor([1, 2, 3, 4]), ["1:1"]);
+  assert.deepEqual(validateLocationCoverage(valid, ["1:1"]), { checked: 4, verses: 1 });
 
-  const gap = selectVerseRows(`${header}\n1,1,1,بسم\n1,1,3,الله\n`, ["1:1"]);
-  assert.throws(() => validateLocationCoverage(gap, ["1:1"]), /Missing MAQAM location: 1:1:2/);
+  const missingFirst = selectVerseRows(csvFor([2, 3, 4]), ["1:1"]);
+  assert.throws(() => validateLocationCoverage(missingFirst, ["1:1"]), /Missing MAQAM location: 1:1:1/);
 
-  const duplicate = selectVerseRows(`${header}\n1,1,1,بسم\n1,1,1,بسم\n`, ["1:1"]);
+  const missingMiddle = selectVerseRows(csvFor([1, 3, 4]), ["1:1"]);
+  assert.throws(() => validateLocationCoverage(missingMiddle, ["1:1"]), /Missing MAQAM location: 1:1:2/);
+
+  const missingFinal = selectVerseRows(csvFor([1, 2, 3]), ["1:1"]);
+  assert.throws(() => validateLocationCoverage(missingFinal, ["1:1"]), /Missing MAQAM location: 1:1:4/);
+
+  const duplicate = selectVerseRows(`${header}\n1,1,1,a\n1,1,1,b\n1,1,2,c\n1,1,3,d\n1,1,4,e\n`, ["1:1"]);
   assert.throws(() => validateLocationCoverage(duplicate, ["1:1"]), /Duplicate/);
 
-  const missingVerse = selectVerseRows(`${header}\n1,1,1,بسم\n`, ["1:1", "1:2"]);
+  const unexpected = selectVerseRows(csvFor([1, 2, 3, 4, 5]), ["1:1"]);
+  assert.throws(() => validateLocationCoverage(unexpected, ["1:1"]), /Unexpected MAQAM location: 1:1:5/);
+
+  const missingVerse = selectVerseRows(csvFor([1, 2, 3, 4]), ["1:1", "1:2"]);
   assert.throws(() => validateLocationCoverage(missingVerse, ["1:1", "1:2"]), /Missing MAQAM locations for verse: 1:2/);
+
+  // Expected counts come from an independent documented table or supplied counts,
+  // never from the CSV being validated.
+  const supplied = validateLocationCoverage(
+    selectVerseRows(csvFor([1, 2]), ["1:1"]),
+    ["1:1"],
+    { expectedCounts: { "1:1": 2 } },
+  );
+  assert.deepEqual(supplied, { checked: 2, verses: 1 });
+  assert.throws(() => resolveExpectedCounts(["3:4"]), /Missing expected word count for verse\(s\): 3:4/);
+  assert.equal(EXPECTED_VERSE_WORD_COUNTS["61:2"], 8, "61:2 count includes dropped joined token 61:2:1");
 });
 
 test("builder_BuildDatasetRejectsMisalignedWords", () => {
@@ -860,30 +898,31 @@ test("builder_BuildDatasetRejectsMisalignedWords", () => {
   assert.equal(ds.meta.alignment.segmentation_exceptions[0].id, "61:2:1");
 });
 
-test("builder_CliEndToEndOfflineWithMockQuraniServer", async () => {
+test("builder_CliEndToEndOfflineWithMockQuraniServerAndMockedProvenance", async () => {
   const dir = mkdtempSync(join(tmpdir(), "patterns-builder-"));
   const csvPath = join(dir, "maqam.mini.csv");
   const outPath = join(dir, "gold.json");
+  // 1:3 has two MAQAM tokens in the documented expected-count table.
   writeFileSync(
     csvPath,
-    ["surah_index,verse_index,word_index,tanzil_imlaay", "1,1,1,بسم", "1,1,2,الله"].join("\n") + "\n",
+    ["surah_index,verse_index,word_index,tanzil_imlaay", "1,3,1,الرحمن", "1,3,2,الرحيم"].join("\n") + "\n",
   );
   const server = createServer((req, res) => {
-    if (req.url === "/gw/qh/v1/morphology/word/1:1:1") {
+    if (req.url === "/gw/qh/v1/morphology/word/1:3:1") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
         data: {
-          word: { text: "بِسْمِ" },
+          word: { text: "ٱلرَّحۡمَٰنِ" },
           morphology: { all_tags: [{ category: "Asma", code: "سم", meaning: "noun" }, { category: "Sarf", code: "و1", meaning: "وزن الكلمة: افْع" }] },
         },
       }));
       return;
     }
-    if (req.url === "/gw/qh/v1/morphology/word/1:1:2") {
+    if (req.url === "/gw/qh/v1/morphology/word/1:3:2") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
         data: {
-          word: { text: "ٱللَّهِ" },
+          word: { text: "ٱلرَّحِيمِ" },
           morphology: { all_tags: [{ category: "Asma", code: "سم", meaning: "proper noun" }] },
         },
       }));
@@ -902,7 +941,7 @@ test("builder_CliEndToEndOfflineWithMockQuraniServer", async () => {
         QURANI_BASE_URL: `http://127.0.0.1:${port}`,
         MAQAM_CSV_PATH: csvPath,
         GOLD_PATTERNS_OUT: outPath,
-        GOLD_VERSES: "1:1",
+        GOLD_VERSES: "1:3",
         QURANI_PACING_MS: "0",
         QURANI_MAX_RETRIES: "0",
       },
@@ -910,13 +949,405 @@ test("builder_CliEndToEndOfflineWithMockQuraniServer", async () => {
     const ds = JSON.parse(readFileSync(outPath, "utf8"));
     assert.equal(ds.entries.length, 2);
     assert.deepEqual(ds.entries[0].reference_patterns, ["افْع"]);
-    assert.equal(ds.entries[0].source_word_uthmani, "بِسْمِ");
+    assert.equal(ds.entries[0].source_word_uthmani, "ٱلرَّحۡمَٰنِ");
     assert.deepEqual(ds.entries[1].reference_patterns, []);
     assert.equal(ds.entries[1].grammatical_class, "nominal");
-    assert.equal(ds.meta.license, "Misraj Non-Commercial License (NCL)");
+    assert.equal(ds.meta.source_kind, "mocked");
+    assert.equal(ds.meta.official_reference, false);
+    assert.match(ds.meta.reference_source, /Mocked morphology endpoint/);
+    assert.ok(!/word-level morphology API, Sarf tags/.test(ds.meta.reference_source));
+    assert.ok(!ds.meta.source_url.includes("/gw/"));
+    assert.match(ds.meta.license, /Unverified/);
+    assert.match(ds.meta.attribution, /not official Qurani\.ai annotations/);
     assert.equal(ds.meta.retrieved.length, 10);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---- CodeRabbit regression coverage
+
+test("patterns_client_BodyReadTransientErrorsRetriedAndJsonSyntaxNotRetried", async () => {
+  for (const [name, fakeError, expected] of [
+    ["timeout", new DOMException("timed out", "TimeoutError"), "timeout"],
+    ["network", new TypeError("body stream failed"), "network_error"],
+  ]) {
+    let calls = 0;
+    const sleeps = [];
+    const client = createClient({
+      fetchImpl: async () => {
+        calls++;
+        return {
+          status: 200,
+          headers: new Headers(),
+          json: async () => {
+            throw fakeError;
+          },
+        };
+      },
+      maxRetries: 2,
+      retryBaseMs: 50,
+      sleep: async (ms) => sleeps.push(ms),
+    });
+    const r = await client.requestPatterns("الحمد");
+    assert.equal(r.outcome, "api_error", name);
+    assert.equal(r.error, expected, name);
+    assert.equal(r.attempts, 3, name);
+    assert.equal(calls, 3, name);
+    assert.deepEqual(sleeps, [50, 100], name);
+  }
+
+  let syntaxCalls = 0;
+  const syntaxClient = createClient({
+    fetchImpl: async () => {
+      syntaxCalls++;
+      return res(200, "{not json");
+    },
+    maxRetries: 2,
+    sleep: async () => assert.fail("JSON syntax error must not be retried"),
+  });
+  const sr = await syntaxClient.requestPatterns("الحمد");
+  assert.equal(sr.outcome, "malformed");
+  assert.equal(sr.error, "invalid_json");
+  assert.equal(sr.attempts, 1);
+  assert.equal(syntaxCalls, 1);
+});
+
+test("patterns_metrics_NetworkRequestsCountRetriesAndFailuresWithSeparateUniqueQueries", async () => {
+  // Same query repeated in the dataset: one unique query, two HTTP attempts (429 then success).
+  let calls = 0;
+  const client = createClient({
+    fetchImpl: async () => {
+      calls++;
+      if (calls === 1) return res(429, { error: "slow down" }, { "retry-after": "0" });
+      return res(200, items("فَعْل"));
+    },
+    maxRetries: 2,
+    sleep: async () => {},
+  });
+  const r = await runBenchmark({
+    dataset: dataset([
+      entry("1:1:1", "و1", ["فَعْل"]),
+      entry("1:1:2", "و1", ["فَعْل"]),
+    ]),
+    client,
+  });
+  assert.equal(calls, 2);
+  assert.equal(r.meta.network_requests, 2, "429 plus success is two HTTP attempts");
+  assert.equal(r.meta.unique_query_words, 1, "repeated query is one unique query");
+  assert.equal(r.rows[0].outcome, "matched_exact");
+  assert.equal(r.rows[1].outcome, "matched_exact");
+
+  // Failed attempts after exhausted retries are also counted.
+  let failCalls = 0;
+  const failing = createClient({
+    fetchImpl: async () => {
+      failCalls++;
+      return res(500, { error: "boom" });
+    },
+    maxRetries: 2,
+    retryBaseMs: 0,
+    sleep: async () => {},
+  });
+  const failed = await runBenchmark({
+    dataset: dataset([
+      entry("1:1:1", "و1", ["فَعْل"]),
+      entry("1:1:2", "و1", ["فَعِل"]),
+    ]),
+    client: failing,
+  });
+  assert.equal(failCalls, 3, "initial attempt plus two retries");
+  assert.equal(failed.meta.network_requests, 3);
+  assert.equal(failed.meta.unique_query_words, 1);
+  assert.equal(failed.metrics.population.technical_failures, 2);
+});
+
+test("patterns_metrics_PopulationInvariantsAndZeroDenominators", async () => {
+  const client = fakeClient({
+    "و1": items("فَعْل"),
+    "و2": items("فَعْل", "فَعِل"),
+    "و3": [],
+    "و4": { outcome: "malformed", status: 200, error: "invalid_json" },
+    "و5": { outcome: "api_error", status: 503, error: "server_error" },
+  });
+  const r = await runBenchmark({
+    dataset: dataset([
+      entry("1:1:1", "و1", ["فَعْل"]),
+      entry("1:1:2", "و2", ["فَعِل"]),
+      entry("1:1:3", "و3", ["فَعْل"]),
+      entry("1:1:4", "و4", ["فَعْل"]),
+      entry("1:1:5", "و5", ["فَعْل"]),
+      entry("1:1:6", "لا", []),
+    ]),
+    client,
+    mode: "live-proxy",
+    environment: { endpoint: "https://siwar-explorer.itqan.dev", auth_mode: "proxy_injected_key" },
+  });
+  const p = r.metrics.population;
+  const a = r.metrics.api;
+  const g = r.metrics.agreement;
+  assert.equal(p.total_reference_entries, 6);
+  assert.equal(p.comparable_entries, 5);
+  assert.equal(p.excluded_entries, 1);
+  assert.equal(p.evaluated_entries, 3);
+  assert.equal(p.single_candidate_entries, 1);
+  assert.equal(p.multi_candidate_entries, 1);
+  assert.equal(p.empty_responses, 1);
+  assert.equal(p.technical_failures, 2);
+  assert.equal(p.evaluated_entries, p.single_candidate_entries + p.multi_candidate_entries + p.empty_responses);
+  assert.equal(p.comparable_entries, p.evaluated_entries + p.technical_failures);
+  assert.equal(p.comparable_entries, g.normalized_matches + g.mismatch_count + p.empty_responses + p.technical_failures);
+  assert.equal(a.evaluated_entries, p.evaluated_entries);
+  assert.equal(a.technical_failures, p.technical_failures);
+  const report = renderReport(r);
+  assert.ok(report.includes("Successfully evaluated entries: 3"));
+  assert.ok(report.includes("Technical failures: 2"));
+  assert.ok(report.includes("evaluated = single + multi + empty"));
+
+  const empty = computeMetrics([]);
+  assert.equal(empty.population.total_reference_entries, 0);
+  assert.equal(empty.agreement.normalized_agreement_rate, null);
+  assert.equal(empty.agreement.single_candidate_agreement_rate, null);
+  assert.equal(empty.agreement.multi_candidate_agreement_rate, null);
+  assert.equal(empty.api.ambiguous_result_rate_among_nonempty, null);
+  assert.ok(!/NaN|Infinity/.test(JSON.stringify(empty)));
+  const onlyFailure = computeMetrics([
+    { reference_pattern_count: 1, outcome: "api_failure", grammatical_class: "nominal", reference_derivation: "x", siwar: null },
+  ]);
+  assert.equal(onlyFailure.population.evaluated_entries, 0);
+  assert.equal(onlyFailure.population.technical_failures, 1);
+  assert.equal(onlyFailure.agreement.single_candidate_agreement_rate, null);
+  assert.ok(!/NaN|Infinity/.test(JSON.stringify(onlyFailure)));
+});
+
+test("builder_provenance_DistinguishesOfficialCustomMockAndSanitizesUrls", async () => {
+  const official = classifyReferenceSource("https://api.qurani.ai");
+  assert.equal(official.kind, "official");
+  assert.equal(official.official, true);
+  assert.equal(official.source_url, "https://api.qurani.ai/gw/qh/v1/morphology/word/{surah}:{ayah}:{position}");
+
+  const custom = classifyReferenceSource("https://user:pass@example.test/secret-path?token=SECRET#frag");
+  assert.equal(custom.kind, "custom");
+  assert.equal(custom.official, false);
+  assert.equal(custom.source_url, "https://example.test");
+  assert.ok(!/user|pass|secret|token|SECRET|frag|path/i.test(custom.source_url));
+
+  const mock = classifyReferenceSource("http://127.0.0.1:9999");
+  assert.equal(mock.kind, "mocked");
+  assert.equal(mock.official, false);
+  assert.throws(() => classifyReferenceSource("http://127.0.0.1:9999", { sourceKind: "official" }), /official.*base URL/i);
+  assert.throws(() => classifyReferenceSource("https://api.qurani.ai", { sourceKind: "weird" }), /must be official/);
+
+  assert.equal(sanitizeEndpointUrl("https://user:pass@proxy.test/private?key=SECRET#frag"), "https://proxy.test");
+  assert.ok(!/user|pass|SECRET|private|frag/.test(sanitizeEndpointUrl("https://user:pass@proxy.test/private?key=SECRET#frag")));
+
+  const src = [{
+    loc: "1:1:1", surah: 1, ayah: 1, word_position: 1, word: "بسم", source_word_uthmani: "بِسْمِ", tags: [],
+  }];
+  const ds = buildGoldDataset(src, {
+    retrieved: "2026-12-21",
+    sourceBaseUrl: "https://user:pass@example.test/secret?token=TOPSECRET",
+    sourceKind: "custom",
+  });
+  assert.equal(ds.meta.source_kind, "custom");
+  assert.equal(ds.meta.official_reference, false);
+  assert.match(ds.meta.reference_source, /Custom morphology endpoint/);
+  assert.ok(!/Qurani\.ai \(Misraj AI\) word-level morphology API/.test(ds.meta.reference_source));
+  assert.match(ds.meta.license, /Unverified/);
+  assert.ok(!JSON.stringify(ds.meta).includes("TOPSECRET"));
+  assert.ok(!JSON.stringify(ds.meta).includes("user:pass"));
+  assert.ok(!JSON.stringify(ds.meta).includes("secret"));
+
+  const r = await runBenchmark({
+    dataset: ds,
+    client: createFixtureClient({ responses: {} }),
+    pacingMs: 0,
+    mode: "fixture",
+    environment: { endpoint: "https://user:pass@siwar.example/private?key=LEAK", auth_mode: "none" },
+  });
+  const report = renderReport(r);
+  assert.match(report, /Reference source kind:\*\* custom/);
+  assert.match(report, /non-official reference source/);
+  assert.ok(!/\*\*Reference:\*\* Qurani\.ai \(Misraj AI\) word-level morphology API, Sarf tags/.test(report));
+  assert.ok(!/Official NCL text/.test(report));
+  assert.ok(!report.includes("LEAK"));
+  assert.ok(!report.includes("user:pass"));
+  assert.ok(!report.includes("siwar.example/private"));
+  assert.ok(report.includes("https://siwar.example"));
+});
+
+test("builder_InvalidVerseSelectionsFailBeforeNetworkOrOutputWrite", async () => {
+  assert.throws(() => parseVerseSpecs(["1:7-1"]), /Invalid verse spec: 1:7-1/);
+  assert.throws(() => parseVerseSpecs([]), /Empty verse selection/);
+  assert.deepEqual(parseExpectedCounts("1:1=4,2:3=8"), { "1:1": 4, "2:3": 8 });
+  assert.throws(() => parseExpectedCounts("bad"), /Invalid expected count entry/);
+
+  const dir = mkdtempSync(join(tmpdir(), "patterns-invalid-"));
+  const outPath = join(dir, "gold.json");
+  writeFileSync(outPath, '{"keep":"existing"}\n');
+  let hits = 0;
+  const server = createServer((req, res) => {
+    hits++;
+    res.writeHead(200, { "content-type": "text/csv" });
+    res.end("surah_index,verse_index,word_index,tanzil_imlaay\n");
+  });
+  try {
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    const run = promisify(execFile);
+    const cases = [
+      ["1:7-1", /Invalid verse spec: 1:7-1/],
+      [",", /at least one verse spec/],
+      ["3:4", /Missing expected word count for verse\(s\): 3:4/],
+    ];
+    for (const [verses, pattern] of cases) {
+      let err;
+      try {
+        await run(process.execPath, ["benchmark/build-gold-patterns.mjs"], {
+          env: {
+            ...process.env,
+            MAQAM_CSV_URL: `http://127.0.0.1:${port}/csv`,
+            MAQAM_CSV_PATH: "",
+            GOLD_PATTERNS_OUT: outPath,
+            GOLD_VERSES: verses,
+            QURANI_BASE_URL: "http://127.0.0.1:9",
+            QURANI_PACING_MS: "0",
+            QURANI_MAX_RETRIES: "0",
+          },
+        });
+      } catch (e) {
+        err = e;
+      }
+      assert.ok(err, `must fail for ${verses}`);
+      assert.match(err.stderr, pattern);
+      assert.equal(hits, 0, `no network request for ${verses}`);
+      assert.equal(readFileSync(outPath, "utf8"), '{"keep":"existing"}\n');
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("builder_IncompleteCsvIsRejectedBeforeWritingOutputOrQueryingWords", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "patterns-incomplete-"));
+  const csvPath = join(dir, "maqam.csv");
+  const outPath = join(dir, "gold.json");
+  writeFileSync(outPath, '{"keep":"existing"}\n');
+  writeFileSync(
+    csvPath,
+    ["surah_index,verse_index,word_index,tanzil_imlaay", "1,1,1,بسم", "1,1,2,الله", "1,1,3,الرحمن"].join("\n") + "\n",
+  );
+  let hits = 0;
+  const server = createServer((req, res) => {
+    hits++;
+    res.writeHead(500);
+    res.end();
+  });
+  try {
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    const run = promisify(execFile);
+    let err;
+    try {
+      await run(process.execPath, ["benchmark/build-gold-patterns.mjs"], {
+        env: {
+          ...process.env,
+          QURANI_BASE_URL: `http://127.0.0.1:${port}`,
+          MAQAM_CSV_PATH: csvPath,
+          GOLD_PATTERNS_OUT: outPath,
+          GOLD_VERSES: "1:1",
+          QURANI_PACING_MS: "0",
+          QURANI_MAX_RETRIES: "0",
+        },
+      });
+    } catch (e) {
+      err = e;
+    }
+    assert.ok(err);
+    assert.match(err.stderr, /Missing MAQAM location: 1:1:4/);
+    assert.equal(hits, 0, "no word query may run for an incomplete snapshot");
+    assert.equal(readFileSync(outPath, "utf8"), '{"keep":"existing"}\n');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("builder_FetchQuraniWordRetriesOnlyTransientAndRespectsRetryAfter", async () => {
+  const okBody = {
+    data: {
+      word: { text: "بِسْمِ" },
+      morphology: { all_tags: [{ category: "Asma", code: "سم", meaning: "noun" }] },
+    },
+  };
+  for (const status of [400, 401, 403, 404, 422, 501]) {
+    let calls = 0;
+    await assert.rejects(
+      () =>
+        fetchQuraniWord("1:1:1", {
+          baseUrl: "https://test.example",
+          fetchImpl: async () => {
+            calls++;
+            return res(status, { error: "permanent" });
+          },
+          maxRetries: 3,
+          sleepImpl: async () => assert.fail(`HTTP ${status} must not be retried`),
+        }),
+      new RegExp(`HTTP ${status}`),
+    );
+    assert.equal(calls, 1, `permanent HTTP ${status} attempt count`);
+  }
+
+  let calls = 0;
+  const sleeps = [];
+  const ok = await fetchQuraniWord("1:1:1", {
+    baseUrl: "https://test.example",
+    fetchImpl: async () => {
+      calls++;
+      if (calls === 1) return res(429, { error: "slow" }, { "retry-after": "2" });
+      return res(200, okBody);
+    },
+    maxRetries: 2,
+    sleepImpl: async (ms) => sleeps.push(ms),
+    now: () => 0,
+  });
+  assert.equal(calls, 2);
+  assert.deepEqual(sleeps, [2000]);
+  assert.equal(ok.text, "بِسْمِ");
+
+  let netCalls = 0;
+  const netOk = await fetchQuraniWord("1:1:1", {
+    baseUrl: "https://test.example",
+    fetchImpl: async () => {
+      netCalls++;
+      if (netCalls === 1) throw new TypeError("fetch failed");
+      return res(200, okBody);
+    },
+    maxRetries: 2,
+    retryBaseMs: 10,
+    sleepImpl: async () => {},
+  });
+  assert.equal(netCalls, 2);
+  assert.equal(netOk.text, "بِسْمِ");
+
+  let exhaustedCalls = 0;
+  const exhaustedSleeps = [];
+  await assert.rejects(
+    () =>
+      fetchQuraniWord("1:1:1", {
+        baseUrl: "https://test.example",
+        fetchImpl: async () => {
+          exhaustedCalls++;
+          return res(503, { error: "down" });
+        },
+        maxRetries: 2,
+        retryBaseMs: 500,
+        sleepImpl: async (ms) => exhaustedSleeps.push(ms),
+      }),
+    /HTTP 503/,
+  );
+  assert.equal(exhaustedCalls, 3, "initial attempt plus two retries");
+  assert.deepEqual(exhaustedSleeps, [500, 1000]);
 });

@@ -1,7 +1,9 @@
 // Compares Siwar's `public/pattern` endpoint with Quranic word patterns.
 // The full reference snapshot is generated locally into benchmark/.local/ (gitignored)
 // by benchmark/build-gold-patterns.mjs.
-// Usage: SIWAR_KEY=... node benchmark/run-patterns.mjs   (writes .local/pattern-results.json and PATTERNS-REPORT.md)
+// Live Siwar responses are processed in memory only. Returned patterns, lemmas,
+// and candidate sets are never written to disk or reused across runs.
+// Usage: SIWAR_KEY=... node benchmark/run-patterns.mjs   (writes a diagnostics-only summary and PATTERNS-REPORT.md)
 // Without SIWAR_KEY, set SIWAR_BASE_URL to a Siwar proxy that injects the key, for example
 // SIWAR_BASE_URL=https://siwar-explorer.itqan.dev node benchmark/run-patterns.mjs
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -90,6 +92,18 @@ function parseRetryAfter(value, now) {
   return null;
 }
 
+// Report only the endpoint origin. This removes credentials, paths, query strings,
+// and fragments that could contain sensitive values.
+export function sanitizeEndpointUrl(value) {
+  if (!value) return null;
+  try {
+    const u = new URL(value);
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return "invalid-url";
+  }
+}
+
 function validateResponse(body) {
   if (!Array.isArray(body)) return "response is not an array";
   for (const [i, item] of body.entries()) {
@@ -159,8 +173,11 @@ export function createClient({
     if (sendFullHeader) headers["x-full"] = "1";
     let lastError = "request failed";
     let lastStatus = 0;
+    let attempts = 0;
+    const backoff = (attempt) => Math.min(maxRetryWaitMs, retryBaseMs * 2 ** attempt);
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      attempts++;
       let res;
       try {
         res = await fetchImpl(url, {
@@ -174,38 +191,51 @@ export function createClient({
         lastError = timeout ? "timeout" : "network_error";
         lastStatus = 0;
         if (attempt < maxRetries) {
-          await sleep(Math.min(maxRetryWaitMs, retryBaseMs * 2 ** attempt));
+          await sleep(backoff(attempt));
           continue;
         }
-        return { outcome: "api_error", status: 0, error: lastError };
+        return { outcome: "api_error", status: 0, error: lastError, attempts };
       }
 
       const status = res.status;
       lastStatus = status;
-      if (status === 401 || status === 403) throw new AuthError(status);
+      if (status === 401 || status === 403) {
+        const err = new AuthError(status);
+        err.attempts = attempts;
+        throw err;
+      }
       if (status === 429 || status >= 500) {
         lastError = status === 429 ? "rate_limited" : "server_error";
         if (attempt < maxRetries) {
           const retryAfter = parseRetryAfter(res.headers.get("retry-after"), now);
-          const wait = retryAfter === null ? retryBaseMs * 2 ** attempt : retryAfter;
+          const wait = retryAfter === null ? backoff(attempt) : retryAfter;
           await sleep(Math.min(maxRetryWaitMs, Math.max(0, wait)));
           continue;
         }
-        return { outcome: "api_error", status, error: lastError };
+        return { outcome: "api_error", status, error: lastError, attempts };
       }
-      if (status < 200 || status >= 300) return { outcome: "api_error", status, error: "http_error" };
+      if (status < 200 || status >= 300) return { outcome: "api_error", status, error: "http_error", attempts };
 
       let body;
       try {
         body = await res.json();
-      } catch {
-        return { outcome: "malformed", status, error: "invalid_json" };
+      } catch (err) {
+        const syntax = err instanceof SyntaxError || err?.name === "SyntaxError";
+        if (syntax) return { outcome: "malformed", status, error: "invalid_json", attempts };
+        const timeout = err?.name === "TimeoutError" || err?.name === "AbortError";
+        lastError = timeout ? "timeout" : "network_error";
+        lastStatus = status;
+        if (attempt < maxRetries) {
+          await sleep(backoff(attempt));
+          continue;
+        }
+        return { outcome: "api_error", status, error: lastError, attempts };
       }
       const problem = validateResponse(body);
-      if (problem) return { outcome: "malformed", status, error: problem };
-      return { outcome: "ok", status, items: body };
+      if (problem) return { outcome: "malformed", status, error: problem, attempts };
+      return { outcome: "ok", status, items: body, attempts };
     }
-    return { outcome: "api_error", status: lastStatus, error: lastError };
+    return { outcome: "api_error", status: lastStatus, error: lastError, attempts };
   }
 
   return { requestPatterns };
@@ -217,14 +247,18 @@ export function createFixtureClient(fixture, { defaultStatus = 404 } = {}) {
   return {
     async requestPatterns(query) {
       const entry = responses[query];
-      if (!entry) return { outcome: "api_error", status: defaultStatus, error: "http_error" };
+      if (!entry) return { outcome: "api_error", status: defaultStatus, error: "http_error", attempts: 1 };
       const status = entry.status ?? 200;
-      if (status === 401 || status === 403) throw new AuthError(status);
-      if (status < 200 || status >= 300) return { outcome: "api_error", status, error: "fixture_error" };
-      if (entry.body === undefined) return { outcome: "malformed", status, error: "invalid_json" };
+      if (status === 401 || status === 403) {
+        const err = new AuthError(status);
+        err.attempts = 1;
+        throw err;
+      }
+      if (status < 200 || status >= 300) return { outcome: "api_error", status, error: "fixture_error", attempts: 1 };
+      if (entry.body === undefined) return { outcome: "malformed", status, error: "invalid_json", attempts: 1 };
       const problem = validateResponse(entry.body);
-      if (problem) return { outcome: "malformed", status, error: problem };
-      return { outcome: "ok", status, items: entry.body };
+      if (problem) return { outcome: "malformed", status, error: problem, attempts: 1 };
+      return { outcome: "ok", status, items: entry.body, attempts: 1 };
     },
   };
 }
@@ -255,8 +289,105 @@ function summarizeItems(items) {
 
 const rate = (n, d) => (d ? Math.round((10000 * n) / d) / 100 : null);
 
-// Runs the comparison over every reference entry. Only entries with at least one
-// reference pattern are sent to Siwar; identical query words are requested once.
+// Keep only allowed diagnostics in durable output. Returned patterns, lemmas,
+// candidate sets, and reference pattern values are intentionally omitted.
+function sanitizeRow(row) {
+  const out = {
+    id: row.id,
+    ayah: row.ayah,
+    surah: row.surah,
+    ayah_number: row.ayah_number,
+    word_position: row.word_position,
+    word: row.word,
+    grammatical_class: row.grammatical_class ?? null,
+    reference_derivation: row.reference_derivation ?? null,
+    reference_pattern_count: row.reference_pattern_count ?? 0,
+    outcome: row.outcome,
+    exact_match: row.exact_match ?? null,
+    normalized_match: row.normalized_match ?? null,
+    skeleton_match: row.skeleton_match ?? null,
+  };
+  if (row.excluded_reason) out.excluded_reason = row.excluded_reason;
+  if (row.siwar) {
+    out.siwar = {
+      status: row.siwar.status ?? 0,
+      error: row.siwar.error ?? null,
+      raw_result_count: row.siwar.raw_result_count ?? 0,
+      distinct_pattern_count: row.siwar.distinct_pattern_count ?? 0,
+      blank_pattern_count: row.siwar.blank_pattern_count ?? 0,
+      duplicate_count: row.siwar.duplicate_count ?? 0,
+      ambiguous: Boolean(row.siwar.ambiguous),
+      lexicon_count: row.siwar.lexicon_count ?? 0,
+    };
+  }
+  return out;
+}
+
+function evaluateEntry(base, refs, response) {
+  const errorSiwar = {
+    status: response.status ?? 0,
+    error: response.error ?? "api_error",
+    raw_result_count: 0,
+    distinct_pattern_count: 0,
+    blank_pattern_count: 0,
+    duplicate_count: 0,
+    ambiguous: false,
+    lexicon_count: 0,
+  };
+  if (response.outcome !== "ok") {
+    return {
+      ...base,
+      outcome: response.outcome === "malformed" ? "malformed" : "api_failure",
+      exact_match: null,
+      normalized_match: null,
+      skeleton_match: null,
+      siwar: errorSiwar,
+    };
+  }
+
+  const s = summarizeItems(response.items);
+  const refTrimmed = refs.map((p) => p.trim());
+  const refNormalized = refs.map(normalizePattern).filter(Boolean);
+  const siwarTrimmed = s.returned_patterns;
+  const siwarNormalized = s.normalized_patterns.filter(Boolean);
+  const exactHit = refTrimmed.find((r) => siwarTrimmed.includes(r)) ?? null;
+  const normalizedHit = refNormalized.find((r) => siwarNormalized.includes(r)) ?? null;
+  const exactMatch = exactHit !== null;
+  const normalizedMatch = exactMatch || normalizedHit !== null;
+
+  let outcome;
+  if (s.distinct_pattern_count === 0) outcome = "empty";
+  else if (exactMatch) outcome = "matched_exact";
+  else if (normalizedMatch) outcome = "matched_normalized";
+  else outcome = "mismatch";
+
+  let skeletonMatch = null;
+  if (outcome === "mismatch") {
+    const refSkeletons = refs.map(patternSkeleton);
+    skeletonMatch = siwarTrimmed.some((p) => refSkeletons.includes(patternSkeleton(p)));
+  }
+
+  return {
+    ...base,
+    outcome,
+    exact_match: outcome === "empty" ? false : exactMatch,
+    normalized_match: outcome === "empty" ? false : normalizedMatch,
+    skeleton_match: skeletonMatch,
+    siwar: {
+      status: response.status,
+      raw_result_count: s.raw_result_count,
+      distinct_pattern_count: s.distinct_pattern_count,
+      blank_pattern_count: s.blank_pattern_count,
+      duplicate_count: s.duplicate_count,
+      ambiguous: s.ambiguous,
+      lexicon_count: s.lexicon_count,
+    },
+  };
+}
+
+// Runs the comparison over every reference entry. Identical query words are
+// grouped before execution, evaluated together in memory, and then discarded.
+// No response object is retained or written to durable output.
 export async function runBenchmark({
   dataset,
   client,
@@ -269,11 +400,12 @@ export async function runBenchmark({
   if (!dataset || !Array.isArray(dataset.entries)) throw new Error("Invalid reference dataset: entries[] missing");
   if (!client || typeof client.requestPatterns !== "function") throw new Error("A pattern client is required");
 
-  const cache = new Map();
-  const rows = [];
+  const rows = new Array(dataset.entries.length);
+  const groups = new Map();
   let networkCalls = 0;
+  let requestedQueries = 0;
 
-  for (const entry of dataset.entries) {
+  dataset.entries.forEach((entry, index) => {
     const refs = Array.isArray(entry.reference_patterns)
       ? entry.reference_patterns.filter((p) => typeof p === "string" && p.trim().length > 0)
       : [];
@@ -284,16 +416,13 @@ export async function runBenchmark({
       ayah_number: entry.ayah_number,
       word_position: entry.word_position,
       word: entry.word,
-      root: entry.root ?? null,
       grammatical_class: entry.grammatical_class ?? null,
       reference_derivation: entry.reference_derivation ?? null,
-      reference_patterns: refs,
-      reference_patterns_normalized: refs.map(normalizePattern),
-      reference_tags: entry.reference_tags ?? [],
+      reference_pattern_count: refs.length,
     };
 
     if (!refs.length) {
-      rows.push({
+      rows[index] = sanitizeRow({
         ...base,
         outcome: "excluded",
         excluded_reason: "no_reference_pattern",
@@ -302,90 +431,37 @@ export async function runBenchmark({
         skeleton_match: null,
         siwar: null,
       });
-      continue;
+      return;
     }
 
     const query = String(entry.word ?? "").trim();
-    let response = cache.get(query);
-    if (!response) {
-      if (networkCalls > 0 && pacingMs > 0) await sleep(pacingMs);
-      response = await client.requestPatterns(query);
-      networkCalls++;
-      cache.set(query, response);
+    if (!groups.has(query)) groups.set(query, []);
+    groups.get(query).push({ index, base, refs });
+  });
+
+  for (const [query, group] of groups) {
+    if (requestedQueries > 0 && pacingMs > 0) await sleep(pacingMs);
+    const response = await client.requestPatterns(query);
+    requestedQueries++;
+    const attempts = Number.isInteger(response?.attempts) && response.attempts >= 0 ? response.attempts : 1;
+    networkCalls += attempts;
+    for (const { index, base, refs } of group) {
+      rows[index] = sanitizeRow(evaluateEntry(base, refs, response));
     }
-
-    if (response.outcome !== "ok") {
-      rows.push({
-        ...base,
-        outcome: response.outcome === "malformed" ? "malformed" : "api_failure",
-        exact_match: null,
-        normalized_match: null,
-        skeleton_match: null,
-        siwar: {
-          status: response.status ?? 0,
-          error: response.error ?? "api_error",
-          raw_result_count: 0,
-          returned_patterns: [],
-          normalized_patterns: [],
-          distinct_patterns: [],
-          distinct_pattern_count: 0,
-          blank_pattern_count: 0,
-          duplicate_count: 0,
-          ambiguous: false,
-          lexicon_count: 0,
-        },
-      });
-      continue;
-    }
-
-    const s = summarizeItems(response.items);
-    const siwar = { status: response.status, ...s, matched_pattern: null };
-    const refTrimmed = refs.map((p) => p.trim());
-    const refNormalized = refs.map(normalizePattern).filter(Boolean);
-    const siwarTrimmed = s.returned_patterns;
-    const siwarNormalized = s.normalized_patterns.filter(Boolean);
-    const exactHit = refTrimmed.find((r) => siwarTrimmed.includes(r)) ?? null;
-    const normalizedHit = refNormalized.find((r) => siwarNormalized.includes(r)) ?? null;
-    const exactMatch = exactHit !== null;
-    const normalizedMatch = exactMatch || normalizedHit !== null;
-
-    let outcome;
-    if (s.distinct_pattern_count === 0) {
-      outcome = "empty";
-    } else if (exactMatch) {
-      outcome = "matched_exact";
-      siwar.matched_pattern = exactHit;
-    } else if (normalizedMatch) {
-      outcome = "matched_normalized";
-      const refN = refNormalized.find((r) => siwarNormalized.includes(r));
-      siwar.matched_pattern = s.returned_patterns.find((p) => normalizePattern(p) === refN) ?? null;
-    } else {
-      outcome = "mismatch";
-    }
-
-    let skeletonMatch = null;
-    if (outcome === "mismatch") {
-      const refSkeletons = refs.map(patternSkeleton);
-      skeletonMatch = siwarTrimmed.some((p) => refSkeletons.includes(patternSkeleton(p)));
-    }
-
-    rows.push({
-      ...base,
-      outcome,
-      exact_match: outcome === "empty" ? false : exactMatch,
-      normalized_match: outcome === "empty" ? false : normalizedMatch,
-      skeleton_match: skeletonMatch,
-      siwar,
-    });
+    // response goes out of scope here; it is not cached for other queries.
   }
 
   const metrics = computeMetrics(rows);
-  const mismatchesRows = rows.filter((r) => r.reference_patterns.length > 0 && r.outcome === "mismatch").slice(0, maxRepresentative);
+  const mismatchesRows = rows
+    .filter((r) => (r.reference_pattern_count ?? 0) > 0 && r.outcome === "mismatch")
+    .slice(0, maxRepresentative);
 
   return {
     meta: {
       title: dataset.meta?.title ?? "Quran word patterns benchmark",
       reference_source: dataset.meta?.reference_source ?? null,
+      source_kind: dataset.meta?.source_kind ?? "unknown",
+      official_reference: dataset.meta?.official_reference === true,
       source_url: dataset.meta?.source_url ?? null,
       source_docs: dataset.meta?.source_docs ?? null,
       license: dataset.meta?.license ?? null,
@@ -398,9 +474,14 @@ export async function runBenchmark({
       dataset_notes: dataset.meta?.notes ?? [],
       alignment: dataset.meta?.alignment ?? null,
       mode,
-      environment: { node: process.version, ...environment },
+      environment: {
+        ...environment,
+        endpoint: sanitizeEndpointUrl(environment.endpoint),
+        node: process.version,
+      },
       network_requests: networkCalls,
-      unique_query_words: cache.size,
+      unique_query_words: requestedQueries,
+      response_retention: "none: live responses processed in memory only",
     },
     metrics,
     representative_mismatches: mismatchesRows.map((r) => r.id),
@@ -410,7 +491,13 @@ export async function runBenchmark({
 
 // Recompute every metric from rows. Exported so saved results can be audited without network calls.
 export function computeMetrics(rows) {
-  const comparable = rows.filter((r) => r.reference_patterns.length > 0);
+  const refCount = (r) =>
+    Number.isInteger(r.reference_pattern_count)
+      ? r.reference_pattern_count
+      : Array.isArray(r.reference_patterns)
+        ? r.reference_patterns.length
+        : 0;
+  const comparable = rows.filter((r) => refCount(r) > 0);
   const excluded = rows.filter((r) => r.outcome === "excluded");
   const evaluated = comparable.filter((r) => r.outcome !== "api_failure" && r.outcome !== "malformed");
   const nonEmpty = evaluated.filter((r) => (r.siwar?.distinct_pattern_count ?? 0) > 0);
@@ -476,10 +563,17 @@ export function computeMetrics(rows) {
       comparable_entries: comparable.length,
       excluded_entries: excluded.length,
       excluded_by_class: excludedByClass,
-      ambiguous_reference_entries: comparable.filter((r) => r.reference_patterns.length > 1).length,
+      evaluated_entries: evaluated.length,
+      single_candidate_entries: single.length,
+      multi_candidate_entries: multi.length,
+      empty_responses: emptyResponses,
+      technical_failures: apiFailures + malformedResponses,
+      ambiguous_reference_entries: comparable.filter((r) => refCount(r) > 1).length,
     },
     api: {
       api_success: evaluated.length,
+      evaluated_entries: evaluated.length,
+      technical_failures: apiFailures + malformedResponses,
       api_coverage_rate: rate(evaluated.length, comparable.length),
       nonempty_results: nonEmpty.length,
       empty_responses: emptyResponses,
@@ -515,7 +609,8 @@ export function computeMetrics(rows) {
       share_of_matches_from_multi_candidate: rate(multiMatches, normalizedMatches),
     },
     breakdown: { by_class: byClass, by_reference_derivation: byDerivation },
-    denominators: "Headline rates use comparable_entries as denominator. Single-candidate agreement uses only entries with exactly one distinct non-blank returned pattern; multi-candidate uses entries with two or more. Empty responses have zero candidates and are separate.",
+    denominators:
+      "Headline agreement, mismatch, empty-response, and technical-failure rates use comparable_entries as denominator. Evaluated entries = single + multi + empty. Comparable entries = evaluated + technical failures. Comparable entries = matched + mismatched + empty + technical failures. Single-candidate agreement uses single_candidate_entries (successfully evaluated entries with exactly one distinct non-blank returned pattern); multi-candidate agreement uses multi_candidate_entries (two or more). Zero-denominator rates are null (n/a).",
   };
 }
 
@@ -531,7 +626,12 @@ export function renderReport(results) {
   const live = String(meta.mode).startsWith("live");
   const modeLabel = live ? `Live API run (${meta.mode})` : `Offline fixture/mock run (${meta.mode}) - NOT live API measurements`;
   const authMode = meta.environment.auth_mode ?? "unknown";
-  const endpoint = meta.environment.endpoint ?? "unknown";
+  const endpoint = sanitizeEndpointUrl(meta.environment.endpoint) ?? "unknown";
+  const sourceKind = meta.source_kind ?? (meta.official_reference === true ? "official" : "unknown");
+  const officialReference = meta.official_reference === true || sourceKind === "official";
+  const sourceUrl = officialReference
+    ? meta.source_url || "unknown"
+    : sanitizeEndpointUrl(meta.source_url) ?? "unknown";
 
   const lines = [];
   lines.push("# Siwar `public/pattern` vs Quranic word patterns");
@@ -544,18 +644,29 @@ export function renderReport(results) {
   lines.push("");
   lines.push("## 2. Reference source and licence");
   lines.push("");
+  lines.push(`- **Reference source kind:** ${sourceKind}${officialReference ? " (official)" : " (not official Qurani.ai API)"}`);
   lines.push(`- **Reference:** ${meta.reference_source || "unknown"}`);
-  lines.push(`- **Endpoint / location scheme:** \`${meta.source_url || "unknown"}\``);
-  lines.push(`- **Documentation:** ${meta.source_docs || "unknown"}`);
-  lines.push(`- **Licence:** ${meta.license || "unknown"} (${meta.license_url || "no link"})`);
-  lines.push("- **Official NCL text:** https://github.com/misraj-ai/quranhub/blob/main/LICENSE");
-  lines.push(`- **Attribution:** ${meta.attribution || "unknown"}`);
+  lines.push(`- **Endpoint / location scheme:** \`${sourceUrl}\``);
+  lines.push(`- **Documentation:** ${meta.source_docs || (officialReference ? "unknown" : "not applicable")}`);
+  if (officialReference) {
+    lines.push(`- **Licence:** ${meta.license || "unknown"} (${meta.license_url || "no link"})`);
+    lines.push("- **Official NCL text:** https://github.com/misraj-ai/quranhub/blob/main/LICENSE");
+  } else {
+    lines.push(`- **Licence:** ${meta.license || "unknown (not verified for this source)"} (${meta.license_url || "no link"})`);
+  }
+  lines.push(`- **Attribution:** ${meta.attribution || (officialReference ? "unknown" : "not verified")}`);
   lines.push(`- **Word spelling and location alignment:** ${meta.word_text_source || "unknown"}`);
   lines.push(`- **Snapshot date:** ${meta.retrieved || "unknown"}`);
   lines.push("");
-  lines.push("The reference is a small, traceable excerpt of Qurani.ai word-level morphology annotations. Qurani.ai is published under the Misraj Non-Commercial License (NCL); the repository MIT licence does not replace that data licence. Qurani.ai exposes an explicit `وزن الكلمة` tag for many nominals and a `فN` verb-form tag for verbs. Verb patterns are derived from the verb-form tag using the rules in `benchmark/.local/gold-patterns.json`; nominal patterns are taken verbatim from the `وزن الكلمة` tag. No reference annotation was edited or invented.");
-  lines.push("");
-  lines.push("The full reference snapshot is **not committed**. The official terms do not clearly grant redistribution rights for API annotations or responses, so `benchmark/build-gold-patterns.mjs` regenerates the reference locally into `benchmark/.local/` (gitignored). This report lists mismatch locations only; pattern values are omitted and can be inspected by running the local benchmark.");
+  if (officialReference) {
+    lines.push("The reference is a small, traceable excerpt of Qurani.ai word-level morphology annotations. Qurani.ai is published under the Misraj Non-Commercial License (NCL); the repository MIT licence does not replace that data licence. Qurani.ai exposes an explicit `وزن الكلمة` tag for many nominals and a `فN` verb-form tag for verbs. Verb patterns are derived from the verb-form tag using the rules in `benchmark/.local/gold-patterns.json`; nominal patterns are taken verbatim from the `وزن الكلمة` tag. No reference annotation was edited or invented.");
+    lines.push("");
+    lines.push("The full reference snapshot is **not committed**. The official terms do not clearly grant redistribution rights for API annotations or responses, so `benchmark/build-gold-patterns.mjs` regenerates the reference locally into `benchmark/.local/` (gitignored). This report lists mismatch locations only; pattern values are omitted and can be inspected by running the local benchmark.");
+  } else {
+    lines.push("This report used a non-official reference source. Its annotations are not attributed to the official Qurani.ai / Misraj AI API, and their licence or redistribution terms were not verified. Do not cite this run as official Qurani.ai data.");
+    lines.push("");
+    lines.push("The full reference snapshot is **not committed**. The operator regenerates the reference locally with `benchmark/build-gold-patterns.mjs`, and this report lists mismatch locations only. Pattern values are omitted and can be inspected by running the local benchmark.");
+  }
   lines.push("");
   lines.push("## 3. Dataset composition");
   lines.push("");
@@ -563,8 +674,13 @@ export function renderReport(results) {
   lines.push(`- Total reference entries: ${p.total_reference_entries}`);
   lines.push(`- Entries with a comparable reference pattern: ${p.comparable_entries}`);
   lines.push(`- Excluded entries (no applicable pattern): ${p.excluded_entries} (${Object.entries(p.excluded_by_class).map(([k, v]) => `${k}: ${v}`).join(", ") || "none"})`);
+  lines.push(`- Successfully evaluated entries: ${p.evaluated_entries}`);
+  lines.push(`- Single-candidate responses: ${p.single_candidate_entries}`);
+  lines.push(`- Multi-candidate responses: ${p.multi_candidate_entries}`);
+  lines.push(`- Empty responses: ${p.empty_responses}`);
+  lines.push(`- Technical failures: ${p.technical_failures}`);
   lines.push(`- Comparable entries with ambiguous reference (more than one pattern): ${p.ambiguous_reference_entries}`);
-  lines.push(`- Unique query words sent to Siwar: ${meta.unique_query_words ?? "n/a"} (${meta.network_requests ?? "n/a"} network requests; repeated words are cached)`);
+  lines.push(`- Unique query words sent to Siwar: ${meta.unique_query_words ?? "n/a"}; HTTP attempts counted (all fetches including retries and failures): ${meta.network_requests ?? "n/a"}. Identical query words are grouped in memory and processed once; response values are not cached or persisted.`);
   if (meta.alignment) {
     const al = meta.alignment;
     lines.push(`- Alignment verification: ${al.checked} checked; missing locations: ${al.missing_locations}; duplicate locations: ${al.duplicate_locations}; misaligned locations: ${al.misaligned_locations}; documented orthographic exceptions: ${al.orthographic_exceptions.length}; segmentation exceptions: ${(al.segmentation_exceptions || []).length}`);
@@ -582,14 +698,16 @@ export function renderReport(results) {
     lines.push(`- Exceptional segmentation: ${meta.alignment.segmentation_exceptions.map((e) => `${e.id}: ${String(e.reason).replace(/[.;]+$/, "")}`).join("; ")}.`);
   }
   if (meta.alignment) {
-    lines.push("- MAQAM query words and Qurani.ai Uthmani words are checked at every location. Missing, duplicate or misaligned locations stop the local build. Only documented Uthmani/imla'i orthographic differences are accepted; they are recorded in local metadata.");
+    lines.push("- MAQAM query words and reference-source Uthmani words are checked at every location. Missing, duplicate or misaligned locations stop the local build. Only documented Uthmani/imla'i orthographic differences are accepted; they are recorded in local metadata.");
   }
   lines.push("- The query word is the unvocalized imla'i word from the reference token. Entries without a comparable reference pattern are not queried.");
   lines.push("- Attached prefixes, suffixes, and the definite article are kept as written in the query word; the Uthmani source word is preserved separately in the local `gold-patterns.json`. Uthmani spelling is not sent to Siwar.");
   lines.push("- Every response is an array of `{ pattern, lemma, lexiconName }` objects as defined by Siwar's OpenAPI spec. Whitespace-only patterns are counted as blank and ignored for matching; duplicates are collapsed for comparison but counted.");
-  lines.push("- Request pacing, timeout, retry count, retry backoff, and maximum Retry-After wait are configurable. 429 and 5xx responses and network/timeout errors are retried with a bound; 401/403 stop the run. 4xx responses other than 401/403 are recorded as API failures, not retried.");
+  lines.push("- Request pacing, timeout, retry count, retry backoff, and maximum Retry-After wait are configurable. 429 and 5xx responses and network/timeout errors, including errors while reading a response body, are retried with a bound; genuine JSON syntax errors are classified as malformed and are not retried. 401/403 stop the run. 4xx responses other than 401/403 are recorded as API failures and are not retried.");
   lines.push("- Proxy runs send `x-full: 1` to lift the project proxy's 1 MB response cap (documented in README.md); without it a large response is truncated and JSON parsing fails.");
-  lines.push("- A matched entry counts as agreement if the reference pattern equals at least one returned pattern. Multiple returned patterns from different lexicons/lemmas are kept; ambiguity is reported, not hidden.");
+  lines.push("- Live responses are processed in memory only. Returned patterns, lemmas, and candidate sets are never written to local JSON or reused across runs. The results JSON stores only aggregate metrics, reference locations, and non-reconstructable diagnostics.");
+  lines.push("- HTTP request counts count every actual fetch attempt, including retries and failed attempts. `unique_query_words` counts distinct grouped query words and is separate from the HTTP attempt count.");
+  lines.push("- A matched entry counts as agreement if the reference pattern equals at least one returned pattern. Multiple returned patterns from different lexicons/lemmas are evaluated in memory; ambiguity is reported, not hidden, and response values are not persisted.");
   lines.push("- Denominators: " + results.metrics.denominators);
   lines.push("");
   lines.push("## 5. Normalization and matching rules");
@@ -605,9 +723,6 @@ export function renderReport(results) {
   lines.push("");
   lines.push(`- Node.js: ${meta.environment.node || "unknown"}`);
   lines.push(`- Endpoint base: \`${endpoint}\``);
-  if (meta.environment.recalculated_from_cache) {
-    lines.push(`- Recalculation note: ${meta.environment.recalculated_from_cache}`);
-  }
   lines.push("- Generate the local reference snapshot (not committed; needs network):");
   lines.push("");
   lines.push("```bash");
@@ -626,7 +741,7 @@ export function renderReport(results) {
   lines.push("SIWAR_BASE_URL=https://siwar-explorer.itqan.dev node benchmark/run-patterns.mjs");
   lines.push("```");
   lines.push("");
-  lines.push("- Outputs: `benchmark/.local/pattern-results.json` (gitignored) and `benchmark/PATTERNS-REPORT.md`.");
+  lines.push("- Outputs: `benchmark/.local/pattern-results.json` (gitignored; aggregate metrics and non-reconstructable diagnostics only, with no returned patterns, lemmas, or candidate sets) and `benchmark/PATTERNS-REPORT.md`.");
   lines.push("- Optional environment variables: `SIWAR_PACING_MS` (default 1200), `SIWAR_TIMEOUT_MS` (30000), `SIWAR_MAX_RETRIES` (2), `SIWAR_RETRY_BASE_MS` (1000), `SIWAR_MAX_RETRY_WAIT_MS` (30000), `GOLD_PATTERNS` (local reference path), `PATTERN_RESULTS` (local results path).");
   lines.push("- Automated tests use mocked/fixture responses and need no key: `npm test`.");
   lines.push("");
@@ -634,8 +749,12 @@ export function renderReport(results) {
   lines.push("");
   lines.push("| Measure | Count | Rate (denominator = comparable entries) |");
   lines.push("|---|---:|---:|");
-  lines.push(`| Comparable reference entries | ${p.comparable_entries} | 100% |`);
-  lines.push(`| API success (valid array, including empty) | ${a.api_success} | ${pct(a.api_coverage_rate)} |`);
+  lines.push(`| Comparable reference entries | ${p.comparable_entries} | ${pct(rate(p.comparable_entries, p.comparable_entries))} |`);
+  lines.push(`| Successfully evaluated entries (valid array, including empty) | ${p.evaluated_entries} | ${pct(a.api_coverage_rate)} |`);
+  lines.push(`| Single-candidate responses | ${p.single_candidate_entries} | out of ${p.comparable_entries} comparable entries |`);
+  lines.push(`| Multi-candidate responses | ${p.multi_candidate_entries} | out of ${p.comparable_entries} comparable entries |`);
+  lines.push(`| Empty responses (population) | ${p.empty_responses} | out of ${p.comparable_entries} comparable entries |`);
+  lines.push(`| Technical failures (population) | ${p.technical_failures} | out of ${p.comparable_entries} comparable entries |`);
   lines.push(`| Exact agreement | ${g.exact_matches} | ${pct(g.exact_agreement_rate)} |`);
   lines.push(`| Normalized agreement (at least one returned pattern) | ${g.normalized_matches} | ${pct(g.normalized_agreement_rate)} |`);
   lines.push(`| — matched exactly | ${g.matched_exact} | ${pct(rate(g.matched_exact, p.comparable_entries))} |`);
@@ -651,14 +770,14 @@ export function renderReport(results) {
   lines.push(`| Empty response (zero usable patterns) | ${g.zero_candidate_entries} | out of ${p.comparable_entries} comparable entries |`);
   lines.push(`| API failure (network/429/5xx/4xx after retries) | ${a.api_failures} | ${pct(rate(a.api_failures, p.comparable_entries))} |`);
   lines.push(`| Malformed response | ${a.malformed_responses} | ${pct(rate(a.malformed_responses, p.comparable_entries))} |`);
-  lines.push(`| Technical failure (API + malformed) | ${a.api_failures + a.malformed_responses} | ${pct(a.api_failure_rate)} |`);
+  lines.push(`| Technical failure (API + malformed) | ${p.technical_failures} | ${pct(a.api_failure_rate)} |`);
   lines.push(`| Excluded reference entries (no applicable pattern) | ${p.excluded_entries} | out of ${p.total_reference_entries} total entries |`);
   lines.push("");
   lines.push(`Mismatch diagnostics: same consonantal skeleton but different vocalization/presentation = ${g.same_skeleton_mismatches}; different consonantal skeleton = ${g.different_skeleton_mismatches}. Both remain mismatches; for example فَعْل and فِعْل share a skeleton but are different patterns.`);
   lines.push("");
   lines.push(`**Interpretation of the headline rate:** ${g.normalized_matches} of ${p.comparable_entries} comparable entries matched at least one returned pattern (${pct(g.normalized_agreement_rate)}). Of those ${g.normalized_matches} matches, ${g.matches_from_multi_candidate} (${pct(g.share_of_matches_from_multi_candidate)}) came from responses with two or more distinct patterns. Agreement among unambiguous responses is ${g.single_candidate_normalized_matches}/${g.single_candidate_entries} (${pct(g.single_candidate_agreement_rate)}). Any-returned-pattern agreement is therefore optimistic and should not be read as context disambiguation accuracy.`);
   lines.push("");
-  lines.push(`**Overlapping categories and denominators:** the ${p.comparable_entries} comparable entries split into ${g.single_candidate_entries} single-candidate, ${g.multi_candidate_entries} multi-candidate, and ${g.zero_candidate_entries} zero-candidate (empty) responses. Multi-candidate results contain ${g.multi_candidate_normalized_matches} matches and ${g.multi_candidate_entries - g.multi_candidate_normalized_matches} mismatches; single-candidate results contain ${g.single_candidate_normalized_matches} matches and ${g.single_candidate_entries - g.single_candidate_normalized_matches} mismatches. Thus ambiguous-result counts overlap with agreement/mismatch counts, while empty responses do not. Outcome partition: ${g.normalized_matches} matched (${g.exact_matches} exact + ${g.matched_normalized_only} normalized-only) + ${g.mismatch_count} mismatched + ${a.empty_responses} empty + ${a.api_failures + a.malformed_responses} technical failures = ${g.normalized_matches + g.mismatch_count + a.empty_responses + a.api_failures + a.malformed_responses}.`);
+  lines.push(`**Overlapping categories and denominators (population):** ${p.total_reference_entries} total reference entries; ${p.comparable_entries} comparable; ${p.excluded_entries} excluded. Among comparable entries, ${p.evaluated_entries} were successfully evaluated and ${p.technical_failures} were technical failures. Successfully evaluated entries split into ${p.single_candidate_entries} single-candidate, ${p.multi_candidate_entries} multi-candidate, and ${p.empty_responses} zero-candidate (empty) responses. Multi-candidate results contain ${g.multi_candidate_normalized_matches} matches and ${g.multi_candidate_entries - g.multi_candidate_normalized_matches} mismatches; single-candidate results contain ${g.single_candidate_normalized_matches} matches and ${g.single_candidate_entries - g.single_candidate_normalized_matches} mismatches. Ambiguous-result counts overlap with agreement/mismatch counts, while empty responses and technical failures do not. Outcome partition: ${g.normalized_matches} matched (${g.exact_matches} exact + ${g.matched_normalized_only} normalized-only) + ${g.mismatch_count} mismatched + ${a.empty_responses} empty + ${p.technical_failures} technical failures = ${g.normalized_matches + g.mismatch_count + a.empty_responses + p.technical_failures} comparable entries. Invariants: evaluated = single + multi + empty; comparable = evaluated + technical failures; comparable = matched + mismatched + empty + technical failures.`);
   if (metrics.breakdown?.by_class) {
     lines.push("");
     lines.push("### Breakdown by grammatical class");
@@ -669,7 +788,7 @@ export function renderReport(results) {
       lines.push(`| ${cls} | ${s.entries} | ${s.exact_matches} | ${s.normalized_matches} | ${s.mismatches} | ${s.empty_responses} | ${pct(s.exact_agreement_rate)} | ${pct(s.normalized_agreement_rate)} | ${s.single_candidate_normalized_matches}/${s.single_candidate_entries} (${pct(s.single_candidate_agreement_rate)}) | ${s.multi_candidate_normalized_matches}/${s.multi_candidate_entries} (${pct(s.multi_candidate_agreement_rate)}) |`);
     }
     lines.push("");
-    lines.push("Verbal reference patterns are derived from Qurani.ai verb-form tags (canonical form, not full inflection). Siwar returns lexical patterns for many lemmas, so verbal any-match agreement is also optimistic; see the single-candidate vs multi-candidate rows above.");
+    lines.push(`${officialReference ? "Verbal reference patterns are derived from Qurani.ai verb-form tags" : "Verbal reference patterns are derived from the reference source's verb-form tags"} (canonical form, not full inflection). Siwar returns lexical patterns for many lemmas, so verbal any-match agreement is also optimistic; see the single-candidate vs multi-candidate rows above.`);
   }
   lines.push("");
   lines.push("## 8. Representative mismatches");
@@ -690,8 +809,8 @@ export function renderReport(results) {
   lines.push("## 9. Linguistic and technical limitations");
   lines.push("");
   lines.push("- The reference is a small sample of verses selected to cover nominals, derived verbs, weak/geminated/hamzated roots, and particles. It is not the full Quran.");
-  lines.push("- Qurani.ai annotations include surface patterns after phonological change. Siwar lexicons may give a different but linguistically related canonical pattern. This is a reference-vs-lexicon representation issue, not necessarily a Siwar error.");
-  lines.push("- Verb patterns are derived from Qurani.ai verb-form tags; they describe the canonical verb form, not the fully inflected word. Siwar may return patterns for other lemmas or unvocalized variants, so verbal any-match agreement is not the same as correct contextual analysis.");
+  lines.push(`- ${officialReference ? "Qurani.ai annotations" : "Reference-source annotations"} include surface patterns after phonological change. Siwar lexicons may give a different but linguistically related canonical pattern. This is a reference-vs-lexicon representation issue, not necessarily a Siwar error.`);
+  lines.push(`- Verb patterns are derived from ${officialReference ? "Qurani.ai" : "the reference source's"} verb-form tags; they describe the canonical verb form, not the fully inflected word. Siwar may return patterns for other lemmas or unvocalized variants, so verbal any-match agreement is not the same as correct contextual analysis.`);
   lines.push("- Any-returned-pattern matching can inflate agreement when Siwar returns many candidates from different lexicons or lemmas. Single-candidate agreement is reported separately.");
   lines.push("- The query word is written unvocalized in imla'i orthography. Siwar's `pattern` endpoint searches lexicons and may return multiple lemmas and patterns for one surface word; agreement with at least one returned pattern is not the same as a disambiguated analysis of the verse context.");
   lines.push("- Siwar returns whitespace-only patterns for some lexicon entries. Those are counted and ignored for matching; this is a data-representation choice, documented here.");
@@ -740,7 +859,7 @@ async function main() {
     pacingMs: num("SIWAR_PACING_MS", DEFAULT_PACING_MS),
     mode: config.mode === "direct" ? "live-direct" : "live-proxy",
     environment: {
-      endpoint: config.baseUrl,
+      endpoint: sanitizeEndpointUrl(config.baseUrl),
       auth_mode: config.mode === "direct" ? "api_key_header" : "proxy_injected_key",
     },
   });
@@ -753,7 +872,9 @@ async function main() {
   console.log(`Comparable entries: ${m.population.comparable_entries}`);
   console.log(`Normalized agreement: ${m.agreement.normalized_matches} (${pct(m.agreement.normalized_agreement_rate)})`);
   console.log(`Exact agreement: ${m.agreement.exact_matches} (${pct(m.agreement.exact_agreement_rate)})`);
-  console.log(`Mismatches: ${m.agreement.mismatch_count}; empty: ${m.api.empty_responses}; API failures: ${m.api.api_failures}; malformed: ${m.api.malformed_responses}`);
+  console.log(`Mismatches: ${m.agreement.mismatch_count}; empty: ${m.api.empty_responses}; technical failures: ${m.population.technical_failures}`);
+  console.log(`Unique query words: ${results.meta.unique_query_words}; HTTP attempts: ${results.meta.network_requests}`);
+  console.log("Results contain aggregate metrics and non-reconstructable diagnostics only; no Siwar response values are persisted.");
   console.log(`Wrote ${resultsPath} and benchmark/PATTERNS-REPORT.md`);
 }
 

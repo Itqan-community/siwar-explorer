@@ -14,6 +14,127 @@ export const DEFAULT_QURANI_BASE_URL = "https://api.qurani.ai";
 export const DEFAULT_MAQAM_CSV_URL =
   "https://raw.githubusercontent.com/CAMeL-Lab/MAQAM-Quranic-Corpus/main/data/MAQAM%20Dataset.csv";
 export const JOINED_TOKEN_LOCATION = "61:2:1";
+export const DEFAULT_QURANI_WORD_PATH = "/gw/qh/v1/morphology/word/{surah}:{ayah}:{position}";
+
+// Documented MAQAM token counts for DEFAULT_VERSES. These counts were checked
+// independently against Quran.com imla'i verse text (standard whitespace words,
+// excluding standalone pause marks). 61:2 has 8 MAQAM tokens because the MAQAM
+// token at 61:2:1 joins "يا أيها"; the standard text has 9 words. Counts for
+// other selections must be supplied explicitly; they are never inferred from
+// the CSV being validated.
+export const EXPECTED_VERSE_WORD_COUNTS = Object.freeze({
+  "1:1": 4,
+  "1:2": 4,
+  "1:3": 2,
+  "1:4": 3,
+  "1:5": 4,
+  "1:6": 3,
+  "1:7": 9,
+  "2:3": 8,
+  "2:255": 50,
+  "61:1": 11,
+  "61:2": 8,
+  "61:3": 9,
+  "61:4": 11,
+  "94:5": 4,
+  "94:6": 4,
+  "94:7": 3,
+  "94:8": 3,
+  "110:1": 5,
+  "110:2": 7,
+  "110:3": 7,
+  "112:1": 4,
+  "112:2": 2,
+  "112:3": 4,
+  "112:4": 5,
+});
+export const EXPECTED_VERSE_WORD_COUNT_SOURCE =
+  "Documented per-verse MAQAM token counts for DEFAULT_VERSES, independently checked against Quran.com imla'i verse text (standard whitespace words, excluding pause marks). 61:2 has 8 MAQAM tokens because 61:2:1 joins 'يا أيها'; the standard text has 9 words. Supplied documented per-verse counts are required for other selections.";
+
+// Classify the actual reference endpoint. Alternate endpoints must never be
+// presented as the official Qurani.ai API. Only the origin is exposed for
+// non-official sources so URLs cannot leak credentials, paths, queries or fragments.
+export function classifyReferenceSource(baseUrl = DEFAULT_QURANI_BASE_URL, { sourceKind = null } = {}) {
+  let u;
+  try {
+    u = new URL(String(baseUrl));
+  } catch {
+    throw new Error("Invalid QURANI_BASE_URL");
+  }
+  const isOfficialUrl =
+    u.protocol === "https:" &&
+    u.hostname === "api.qurani.ai" &&
+    u.port === "" &&
+    (u.pathname === "/" || u.pathname === "") &&
+    !u.username &&
+    !u.password &&
+    !u.search &&
+    !u.hash;
+  let kind;
+  if (sourceKind !== null && sourceKind !== undefined && sourceKind !== "") {
+    if (!["official", "custom", "mocked"].includes(sourceKind)) {
+      throw new Error("QURANI_SOURCE_KIND must be official, custom, or mocked.");
+    }
+    kind = sourceKind;
+    if (kind === "official" && !isOfficialUrl) {
+      throw new Error("QURANI_SOURCE_KIND=official requires the default official Qurani.ai base URL.");
+    }
+  } else if (isOfficialUrl) {
+    kind = "official";
+  } else if (["localhost", "127.0.0.1", "::1", "[::1]"].includes(u.hostname)) {
+    kind = "mocked";
+  } else {
+    kind = "custom";
+  }
+  const sourceUrl = kind === "official" ? `https://api.qurani.ai${DEFAULT_QURANI_WORD_PATH}` : `${u.protocol}//${u.host}`;
+  if (kind === "official") {
+    return {
+      kind,
+      official: true,
+      requestBaseUrl: String(baseUrl).replace(/\/+$/, ""),
+      reference_source: "Qurani.ai (Misraj AI) word-level morphology API, Sarf tags",
+      source_url: sourceUrl,
+      source_docs:
+        "https://qurani.ai/en/docs/1-general-apis/morphology/Get_Word_Morphological_Analysis_v1_morphology_word__location__get",
+      license: "Misraj Non-Commercial License (NCL)",
+      license_url: "https://qurani.ai/en/terms",
+      license_notes:
+        "Local-only snapshot. Qurani.ai terms do not clearly grant redistribution rights for API annotations; do not commit this file.",
+      attribution:
+        "Morphology annotations: Qurani.ai / Misraj AI (https://qurani.ai). Data used for non-commercial research and benchmark purposes under the Misraj Non-Commercial License. This repository's MIT licence does not replace the data licence.",
+    };
+  }
+  if (kind === "mocked") {
+    return {
+      kind,
+      official: false,
+      requestBaseUrl: String(baseUrl).replace(/\/+$/, ""),
+      reference_source: "Mocked morphology endpoint (not official Qurani.ai API)",
+      source_url: sourceUrl,
+      source_docs: null,
+      license: "Unverified for mocked source (not official Qurani.ai data)",
+      license_url: null,
+      license_notes:
+        "Local-only mocked/test data. Not official Qurani.ai annotations; do not attribute to Qurani.ai / Misraj AI.",
+      attribution:
+        "Reference annotations came from a mocked test endpoint. They are test data and are not official Qurani.ai annotations.",
+    };
+  }
+  return {
+    kind,
+    official: false,
+    requestBaseUrl: String(baseUrl).replace(/\/+$/, ""),
+    reference_source: "Custom morphology endpoint (not official Qurani.ai API)",
+    source_url: sourceUrl,
+    source_docs: null,
+    license: "Unverified for custom source (not verified as Qurani.ai / Misraj NCL data)",
+    license_url: null,
+    license_notes:
+      "Local-only snapshot from a custom endpoint. Licence and redistribution rights were not verified; do not attribute these annotations to Qurani.ai / Misraj AI.",
+    attribution:
+      "Reference annotations came from an operator-configured custom endpoint, not the official Qurani.ai API. Attribution and licence are unverified.",
+  };
+}
 
 // Alignment normalization is separate from pattern normalization. It removes
 // Uthmani recitation marks for comparison only, and never edits stored words.
@@ -49,7 +170,7 @@ export const ORTHOGRAPHIC_VARIANTS = [
 
 export function classifyAlignment(queryWord, uthmaniWord) {
   if (typeof queryWord !== "string" || !queryWord.trim()) return { ok: false, reason: "missing MAQAM query word" };
-  if (typeof uthmaniWord !== "string" || !uthmaniWord.trim()) return { ok: false, reason: "missing Qurani.ai Uthmani word" };
+  if (typeof uthmaniWord !== "string" || !uthmaniWord.trim()) return { ok: false, reason: "missing reference Uthmani word" };
   const query = alignmentKey(queryWord);
   const withDaggerAlef = alignmentKey(uthmaniWord);
   if (query === withDaggerAlef) return { ok: true, kind: "normalized" };
@@ -67,9 +188,67 @@ export function classifyAlignment(queryWord, uthmaniWord) {
   return { ok: false, reason: `alignment mismatch: query key "${query}" vs Uthmani keys "${withDaggerAlef}" / "${withoutDaggerAlef}"` };
 }
 
-export function validateLocationCoverage(rows, verseSpecs = DEFAULT_VERSES) {
+function validateCountMap(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Expected word counts must be an object mapping verse to a positive integer.");
+  }
+  const out = {};
+  for (const [verse, count] of Object.entries(value)) {
+    if (!/^\d+:\d+$/.test(verse) || !Number.isInteger(count) || count < 1) {
+      throw new Error(`Invalid expected word count entry: ${verse}=${count}`);
+    }
+    out[verse] = count;
+  }
+  return out;
+}
+
+export function parseExpectedCounts(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "object" && !Array.isArray(value)) return validateCountMap(value);
+  const text = String(value).trim();
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return validateCountMap(parsed);
+  } catch {
+    // Fall through to the verse=count list format.
+  }
+  const out = {};
+  for (const part of text.split(",").map((s) => s.trim()).filter(Boolean)) {
+    const m = /^(\d+:\d+)=(\d+)$/.exec(part);
+    if (!m) throw new Error(`Invalid expected count entry: ${part}`);
+    const count = Number(m[2]);
+    if (!Number.isInteger(count) || count < 1) throw new Error(`Invalid expected word count entry: ${part}`);
+    out[m[1]] = count;
+  }
+  if (!Object.keys(out).length) throw new Error("GOLD_EXPECTED_COUNTS must contain at least one verse=count entry");
+  return out;
+}
+
+export function resolveExpectedCounts(verseSpecs = DEFAULT_VERSES, expectedCounts = null) {
+  const wanted = parseVerseSpecs(verseSpecs);
+  const supplied = expectedCounts instanceof Map ? Object.fromEntries(expectedCounts) : validateCountMap(expectedCounts || {});
+  const resolved = new Map();
+  const missing = [];
+  for (const verse of wanted) {
+    const value = Object.prototype.hasOwnProperty.call(supplied, verse)
+      ? supplied[verse]
+      : EXPECTED_VERSE_WORD_COUNTS[verse];
+    if (!Number.isInteger(value) || value < 1) missing.push(verse);
+    else resolved.set(verse, value);
+  }
+  if (missing.length) {
+    throw new Error(
+      `Missing expected word count for verse(s): ${missing.sort().join(", ")}; supply documented per-verse counts with GOLD_EXPECTED_COUNTS.`,
+    );
+  }
+  return resolved;
+}
+
+export function validateLocationCoverage(rows, verseSpecs = DEFAULT_VERSES, { expectedCounts = null } = {}) {
   const errors = [];
   const wanted = parseVerseSpecs(verseSpecs);
+  const expected = resolveExpectedCounts(verseSpecs, expectedCounts);
   const byVerse = new Map();
   const seen = new Map();
   for (const row of rows) {
@@ -86,17 +265,19 @@ export function validateLocationCoverage(rows, verseSpecs = DEFAULT_VERSES) {
     return as - bs || aa - ba;
   })) {
     const positions = byVerse.get(verse);
+    const count = expected.get(verse);
     if (!positions || positions.length === 0) {
-      errors.push(`Missing MAQAM locations for verse: ${verse}`);
+      errors.push(`Missing MAQAM locations for verse: ${verse} (expected ${count})`);
       continue;
     }
     const sorted = [...positions].sort((a, b) => a - b);
-    const max = sorted[sorted.length - 1];
-    for (let p = 1; p <= max; p++) {
+    for (let p = 1; p <= count; p++) {
       if (!sorted.includes(p)) errors.push(`Missing MAQAM location: ${verse}:${p}`);
     }
-    for (let i = 1; i < sorted.length; i++) {
-      if (sorted[i] === sorted[i - 1]) errors.push(`Duplicate MAQAM location: ${verse}:${sorted[i]}`);
+    for (const p of sorted) {
+      if (!Number.isInteger(p) || p < 1 || p > count) {
+        errors.push(`Unexpected MAQAM location: ${verse}:${p} (expected positions 1-${count})`);
+      }
     }
   }
   if (errors.length) throw new Error(`Reference location validation failed: ${[...new Set(errors)].join("; ")}`);
@@ -142,7 +323,7 @@ export function buildAlignmentMetadata(sourceWords, { droppedJoinedToken = 0 } =
   const alignment = validateAlignment(sourceWords);
   return {
     method:
-      "Every MAQAM imla'i query word is checked against the Qurani.ai Uthmani word at the same location after alignment normalization. Only documented Uthmani/imla'i orthographic differences are accepted; all other differences fail the build.",
+      "Every MAQAM imla'i query word is checked against the reference-source Uthmani word at the same location after alignment normalization. Only documented Uthmani/imla'i orthographic differences are accepted; all other differences fail the build.",
     ...alignment,
     segmentation_exceptions: droppedJoinedToken > 0
       ? [{
@@ -186,7 +367,10 @@ export function parseCsv(text) {
   return rows;
 }
 
-function parseVerseSpecs(specs) {
+export function parseVerseSpecs(specs) {
+  if (!Array.isArray(specs) || specs.length === 0) {
+    throw new Error("Empty verse selection: provide at least one verse spec");
+  }
   const set = new Set();
   for (const spec of specs) {
     const m = /^(\d+):(\d+)(?:-(\d+))?$/.exec(spec);
@@ -194,8 +378,13 @@ function parseVerseSpecs(specs) {
     const surah = Number(m[1]);
     const from = Number(m[2]);
     const to = Number(m[3] ?? m[2]);
+    if (!Number.isInteger(surah) || surah < 1 || !Number.isInteger(from) || from < 1 || !Number.isInteger(to)) {
+      throw new Error(`Invalid verse spec: ${spec}`);
+    }
+    if (to < from) throw new Error(`Invalid verse spec: ${spec}`);
     for (let a = from; a <= to; a++) set.add(`${surah}:${a}`);
   }
+  if (!set.size) throw new Error("Empty verse selection: provide at least one verse spec");
   return set;
 }
 
@@ -288,7 +477,11 @@ export function deriveReferenceEntry(sourceWord) {
   };
 }
 
-export function buildGoldDataset(sourceWords, { retrieved, droppedJoinedToken = 0, verses = DEFAULT_VERSES } = {}) {
+export function buildGoldDataset(
+  sourceWords,
+  { retrieved, droppedJoinedToken = 0, verses = DEFAULT_VERSES, sourceBaseUrl = DEFAULT_QURANI_BASE_URL, sourceKind = null } = {},
+) {
+  const source = classifyReferenceSource(sourceBaseUrl, { sourceKind });
   const alignment = buildAlignmentMetadata(sourceWords, { droppedJoinedToken });
   const entries = sourceWords.map(deriveReferenceEntry);
   const counts = {
@@ -302,16 +495,17 @@ export function buildGoldDataset(sourceWords, { retrieved, droppedJoinedToken = 
   return {
     meta: {
       title: "Quran word patterns for Siwar `public/pattern` agreement benchmark",
-      reference_source: "Qurani.ai (Misraj AI) word-level morphology API, Sarf tags",
-      source_url: "https://api.qurani.ai/gw/qh/v1/morphology/word/{surah}:{ayah}:{position}",
-      source_docs:
-        "https://qurani.ai/en/docs/1-general-apis/morphology/Get_Word_Morphological_Analysis_v1_morphology_word__location__get",
-      license: "Misraj Non-Commercial License (NCL)",
-      license_url: "https://qurani.ai/en/terms",
-      license_notes:
-        "Local-only snapshot. Qurani.ai terms do not clearly grant redistribution rights for API annotations; do not commit this file.",
-      attribution:
-        "Morphology annotations: Qurani.ai / Misraj AI (https://qurani.ai). Data used for non-commercial research and benchmark purposes under the Misraj Non-Commercial License. This repository's MIT licence does not replace the data licence.",
+      source_kind: source.kind,
+      official_reference: source.official,
+      reference_source: source.reference_source,
+      source_url: source.source_url,
+      source_docs: source.source_docs,
+      license: source.license,
+      license_url: source.license_url,
+      license_notes: source.license_notes,
+      attribution: source.attribution,
+      expected_verse_word_counts: EXPECTED_VERSE_WORD_COUNTS,
+      expected_verse_word_count_source: EXPECTED_VERSE_WORD_COUNT_SOURCE,
       retrieved: retrieved || new Date().toISOString().slice(0, 10),
       verses,
       word_text_source:
@@ -338,39 +532,80 @@ export function buildGoldDataset(sourceWords, { retrieved, droppedJoinedToken = 
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function parseRetryAfter(value, now) {
+  if (!value) return null;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1000);
+  const at = Date.parse(value);
+  if (!Number.isNaN(at)) return Math.max(0, at - now());
+  return null;
+}
+
+const isTransientHttpStatus = (status) => status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+
 async function fetchText(url, timeoutMs) {
   const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), redirect: "follow" });
   if (!res.ok) throw new Error(`HTTP ${res.status} from ${new URL(url).origin}`);
   return res.text();
 }
 
-async function fetchQuraniWord(loc, { baseUrl, timeoutMs, maxRetries }) {
-  const url = `${baseUrl.replace(/\/+$/, "")}/gw/qh/v1/morphology/word/${loc}`;
+// Fetch one morphology record. Permanent HTTP failures (400, 401, 403, 404,
+// 422, and other non-transient 4xx/5xx) stop immediately. Only network errors,
+// timeouts, HTTP 429, and transient 5xx responses are retried with a bound.
+export async function fetchQuraniWord(
+  loc,
+  {
+    baseUrl = DEFAULT_QURANI_BASE_URL,
+    timeoutMs = 30_000,
+    maxRetries = 2,
+    retryBaseMs = 500,
+    maxRetryWaitMs = 30_000,
+    fetchImpl = globalThis.fetch,
+    sleepImpl = sleep,
+    now = Date.now,
+  } = {},
+) {
+  const url = `${baseUrl.replace(/\/+$/, "")}${DEFAULT_QURANI_WORD_PATH.replace("{surah}:{ayah}:{position}", loc)}`;
   let lastError = "request failed";
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    let res;
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-      if (res.status === 429 || res.status >= 500) {
-        lastError = `HTTP ${res.status}`;
-        if (attempt < maxRetries) {
-          await sleep(500 * 2 ** attempt);
-          continue;
-        }
-        throw new Error(lastError);
-      }
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const j = await res.json();
-      const tags = j?.data?.morphology?.all_tags;
-      const text = j?.data?.word?.text;
-      if (!Array.isArray(tags) || typeof text !== "string" || !text.trim()) throw new Error("unexpected morphology response");
-      return { text, tags: tags.map((t) => ({ category: t.category, code: t.code, meaning: t.meaning })) };
+      res = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) });
     } catch (err) {
-      lastError = err?.message || "request failed";
-      if (attempt >= maxRetries) throw new Error(`Qurani.ai ${loc}: ${lastError}`);
-      await sleep(500 * 2 ** attempt);
+      const timeout = err?.name === "TimeoutError" || err?.name === "AbortError";
+      lastError = timeout ? "timeout" : err?.message || "network_error";
+      if (attempt < maxRetries) {
+        await sleepImpl(Math.min(maxRetryWaitMs, retryBaseMs * 2 ** attempt));
+        continue;
+      }
+      throw new Error(`Reference source ${loc}: ${lastError}`);
     }
+    const status = res.status;
+    if (isTransientHttpStatus(status)) {
+      lastError = `HTTP ${status}`;
+      if (attempt < maxRetries) {
+        const retryAfter = parseRetryAfter(res.headers?.get?.("retry-after"), now);
+        const wait = retryAfter === null ? retryBaseMs * 2 ** attempt : retryAfter;
+        await sleepImpl(Math.min(maxRetryWaitMs, Math.max(0, wait)));
+        continue;
+      }
+      throw new Error(`Reference source ${loc}: ${lastError}`);
+    }
+    if (!res.ok) throw new Error(`Reference source ${loc}: HTTP ${status}`);
+    let j;
+    try {
+      j = await res.json();
+    } catch {
+      throw new Error(`Reference source ${loc}: invalid JSON response`);
+    }
+    const tags = j?.data?.morphology?.all_tags;
+    const text = j?.data?.word?.text;
+    if (!Array.isArray(tags) || typeof text !== "string" || !text.trim()) {
+      throw new Error(`Reference source ${loc}: unexpected morphology response`);
+    }
+    return { text, tags: tags.map((t) => ({ category: t.category, code: t.code, meaning: t.meaning })) };
   }
-  throw new Error(`Qurani.ai ${loc}: ${lastError}`);
+  throw new Error(`Reference source ${loc}: ${lastError}`);
 }
 
 async function main() {
@@ -381,19 +616,24 @@ async function main() {
     if (!Number.isFinite(n) || n < 0) throw new Error(`${name} must be a non-negative number`);
     return n;
   };
-  const csvPath = process.env.MAQAM_CSV_PATH || null;
-  const csvText = csvPath
-    ? readFileSync(csvPath, "utf8")
-    : await fetchText(process.env.MAQAM_CSV_URL || DEFAULT_MAQAM_CSV_URL, 120_000);
   const verses = process.env.GOLD_VERSES
     ? process.env.GOLD_VERSES.split(",").map((s) => s.trim()).filter(Boolean)
     : DEFAULT_VERSES;
   if (!verses.length) throw new Error("GOLD_VERSES must contain at least one verse spec");
+  // Validate selection and expected counts before any network request or output write.
+  const expectedCounts = parseExpectedCounts(process.env.GOLD_EXPECTED_COUNTS || null);
+  resolveExpectedCounts(verses, expectedCounts);
+  const baseUrl = process.env.QURANI_BASE_URL || DEFAULT_QURANI_BASE_URL;
+  const sourceKind = process.env.QURANI_SOURCE_KIND || null;
+  const source = classifyReferenceSource(baseUrl, { sourceKind });
+  const csvPath = process.env.MAQAM_CSV_PATH || null;
+  const csvText = csvPath
+    ? readFileSync(csvPath, "utf8")
+    : await fetchText(process.env.MAQAM_CSV_URL || DEFAULT_MAQAM_CSV_URL, 120_000);
   const allWords = selectVerseRows(csvText, verses);
-  validateLocationCoverage(allWords, verses);
+  validateLocationCoverage(allWords, verses, { expectedCounts });
   const words = allWords.filter((w) => w.loc !== JOINED_TOKEN_LOCATION);
   const dropped = allWords.length - words.length;
-  const baseUrl = process.env.QURANI_BASE_URL || DEFAULT_QURANI_BASE_URL;
   const timeoutMs = num("QURANI_TIMEOUT_MS", 30_000);
   const maxRetries = num("QURANI_MAX_RETRIES", 2);
   const pacingMs = num("QURANI_PACING_MS", 150);
@@ -401,10 +641,19 @@ async function main() {
   for (let i = 0; i < words.length; i++) {
     if (i > 0 && pacingMs > 0) await sleep(pacingMs);
     const w = words[i];
-    const q = await fetchQuraniWord(w.loc, { baseUrl, timeoutMs, maxRetries });
+    const q = await fetchQuraniWord(w.loc, {
+      baseUrl: source.requestBaseUrl,
+      timeoutMs,
+      maxRetries,
+    });
     sourceWords.push({ ...w, source_word_uthmani: q.text, tags: q.tags });
   }
-  const dataset = buildGoldDataset(sourceWords, { droppedJoinedToken: dropped, verses });
+  const dataset = buildGoldDataset(sourceWords, {
+    droppedJoinedToken: dropped,
+    verses,
+    sourceBaseUrl: baseUrl,
+    sourceKind,
+  });
   const outPath = process.env.GOLD_PATTERNS_OUT || fileURLToPath(new URL("./.local/gold-patterns.json", import.meta.url));
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, JSON.stringify(dataset, null, 2) + "\n");

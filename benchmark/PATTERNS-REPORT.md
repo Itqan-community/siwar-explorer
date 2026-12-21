@@ -1,6 +1,8 @@
 # Siwar `public/pattern` vs Quranic word patterns
 
-**Run type:** Live API run (live-proxy)
+**Run type:** Historical live API run (live-proxy)
+
+**Historical status:** These results come from the original live-proxy run, before the CodeRabbit response-retention and HTTP-attempt-count corrections. They are not a new live run. Do not cite the historical network request count as verified: retries were not measured in that run. The cached response rows used for an earlier recalculation were deleted and are not used by the current code.
 
 ## 1. Objective
 
@@ -27,8 +29,13 @@ The full reference snapshot is **not committed**. The official terms do not clea
 - Total reference entries: 173
 - Entries with a comparable reference pattern: 102
 - Excluded entries (no applicable pattern): 71 (nominal: 39, other: 32)
+- Successfully evaluated entries: 102
+- Single-candidate responses: 22
+- Multi-candidate responses: 69
+- Empty responses: 11
+- Technical failures: 0
 - Comparable entries with ambiguous reference (more than one pattern): 0
-- Unique query words sent to Siwar: 92 (92 network requests; repeated words are cached)
+- Historical unique query words sent to Siwar: 92. Historical HTTP attempt count: not measured (retries were not tracked in the original run; repeated words were cached in memory then). Current code counts every fetch attempt and does not retain or persist response values.
 - Alignment verification: 173 checked; missing locations: 0; duplicate locations: 0; misaligned locations: 0; documented orthographic exceptions: 5; segmentation exceptions: 1
 
 ## 4. Methodology
@@ -42,10 +49,14 @@ The full reference snapshot is **not committed**. The official terms do not clea
 - The query word is the unvocalized imla'i word from the reference token. Entries without a comparable reference pattern are not queried.
 - Attached prefixes, suffixes, and the definite article are kept as written in the query word; the Uthmani source word is preserved separately in the local `gold-patterns.json`. Uthmani spelling is not sent to Siwar.
 - Every response is an array of `{ pattern, lemma, lexiconName }` objects as defined by Siwar's OpenAPI spec. Whitespace-only patterns are counted as blank and ignored for matching; duplicates are collapsed for comparison but counted.
-- Request pacing, timeout, retry count, retry backoff, and maximum Retry-After wait are configurable. 429 and 5xx responses and network/timeout errors are retried with a bound; 401/403 stop the run. 4xx responses other than 401/403 are recorded as API failures, not retried.
+- Request pacing, timeout, retry count, retry backoff, and maximum Retry-After wait are configurable. 429 and 5xx responses and network/timeout errors, including errors while reading a response body, are retried with a bound; genuine JSON syntax errors are classified as malformed and are not retried. 401/403 stop the run. 4xx responses other than 401/403 are recorded as API failures and are not retried.
 - Proxy runs send `x-full: 1` to lift the project proxy's 1 MB response cap (documented in README.md); without it a large response is truncated and JSON parsing fails.
-- A matched entry counts as agreement if the reference pattern equals at least one returned pattern. Multiple returned patterns from different lexicons/lemmas are kept; ambiguity is reported, not hidden.
-- Denominators: Headline rates use comparable_entries as denominator. Single-candidate agreement uses only entries with exactly one distinct non-blank returned pattern; multi-candidate uses entries with two or more. Empty responses have zero candidates and are separate.
+- Live responses are processed in memory only. Returned patterns, lemmas, and candidate sets are never written to local JSON or reused across runs. The results JSON stores only aggregate metrics, reference locations, and non-reconstructable diagnostics.
+- HTTP request counts count every actual fetch attempt, including retries and failed attempts. `unique_query_words` counts distinct grouped query words and is separate from the HTTP attempt count.
+- A matched entry counts as agreement if the reference pattern equals at least one returned pattern. Multiple returned patterns from different lexicons/lemmas are evaluated in memory; ambiguity is reported, not hidden, and response values are not persisted.
+- **Historical run methodology:** the original live-proxy run cached per-query responses in memory and wrote response rows locally; retries were not counted. Those cached response rows were deleted and are not used by the current code.
+- Denominators: Headline agreement, mismatch, empty-response, and technical-failure rates use comparable_entries as denominator. Evaluated entries = single + multi + empty. Comparable entries = evaluated + technical failures. Comparable entries = matched + mismatched + empty + technical failures. Single-candidate agreement uses single_candidate_entries (successfully evaluated entries with exactly one distinct non-blank returned pattern); multi-candidate agreement uses multi_candidate_entries (two or more). Zero-denominator rates are n/a.
+- Reference builder validation: expected per-verse word counts come from a documented table independently checked against Quran.com imla'i text, or from supplied `GOLD_EXPECTED_COUNTS` for other selections. Reversed or empty verse selections fail before any network request or output write. Non-official `QURANI_BASE_URL` endpoints are labelled custom or mocked and never attributed to Qurani.ai.
 
 ## 5. Normalization and matching rules
 
@@ -60,7 +71,7 @@ The full reference snapshot is **not committed**. The official terms do not clea
 
 - Node.js: v24.22.2
 - Endpoint base: `https://siwar-explorer.itqan.dev`
-- Recalculation note: metrics recalculated from cached live-proxy response rows after the normalization correction; no new SIWAR requests were made.
+- Historical recalculation note: these results were recalculated from cached live-proxy response rows after an earlier normalization correction; no new SIWAR requests were made then. Those cached response files were removed and current code does not read cached responses.
 - Generate the local reference snapshot (not committed; needs network):
 
 ```bash
@@ -79,16 +90,20 @@ SIWAR_KEY=<your key> node benchmark/run-patterns.mjs
 SIWAR_BASE_URL=https://siwar-explorer.itqan.dev node benchmark/run-patterns.mjs
 ```
 
-- Outputs: `benchmark/.local/pattern-results.json` (gitignored) and `benchmark/PATTERNS-REPORT.md`.
+- Outputs: `benchmark/.local/pattern-results.json` (gitignored; aggregate metrics and non-reconstructable diagnostics only, with no returned patterns, lemmas, or candidate sets) and `benchmark/PATTERNS-REPORT.md`.
 - Optional environment variables: `SIWAR_PACING_MS` (default 1200), `SIWAR_TIMEOUT_MS` (30000), `SIWAR_MAX_RETRIES` (2), `SIWAR_RETRY_BASE_MS` (1000), `SIWAR_MAX_RETRY_WAIT_MS` (30000), `GOLD_PATTERNS` (local reference path), `PATTERN_RESULTS` (local results path).
 - Automated tests use mocked/fixture responses and need no key: `npm test`.
 
-## 7. Actual benchmark results
+## 7. Historical benchmark results (do not cite attempt counts as verified)
 
 | Measure | Count | Rate (denominator = comparable entries) |
 |---|---:|---:|
 | Comparable reference entries | 102 | 100% |
-| API success (valid array, including empty) | 102 | 100% |
+| Successfully evaluated entries (valid array, including empty) | 102 | 100% |
+| Single-candidate responses | 22 | out of 102 comparable entries |
+| Multi-candidate responses | 69 | out of 102 comparable entries |
+| Empty responses (population) | 11 | out of 102 comparable entries |
+| Technical failures (population) | 0 | out of 102 comparable entries |
 | Exact agreement | 71 | 69.61% |
 | Normalized agreement (at least one returned pattern) | 72 | 70.59% |
 | — matched exactly | 71 | 69.61% |
@@ -111,7 +126,7 @@ Mismatch diagnostics: same consonantal skeleton but different vocalization/prese
 
 **Interpretation of the headline rate:** 72 of 102 comparable entries matched at least one returned pattern (70.59%). Of those 72 matches, 61 (84.72%) came from responses with two or more distinct patterns. Agreement among unambiguous responses is 11/22 (50%). Any-returned-pattern agreement is therefore optimistic and should not be read as context disambiguation accuracy.
 
-**Overlapping categories and denominators:** the 102 comparable entries split into 22 single-candidate, 69 multi-candidate, and 11 zero-candidate (empty) responses. Multi-candidate results contain 61 matches and 8 mismatches; single-candidate results contain 11 matches and 11 mismatches. Thus ambiguous-result counts overlap with agreement/mismatch counts, while empty responses do not. Outcome partition: 72 matched (71 exact + 1 normalized-only) + 19 mismatched + 11 empty + 0 technical failures = 102.
+**Overlapping categories and denominators (population):** 173 total reference entries; 102 comparable; 71 excluded. Among comparable entries, 102 were successfully evaluated and 0 were technical failures. Successfully evaluated entries split into 22 single-candidate, 69 multi-candidate, and 11 zero-candidate (empty) responses. Multi-candidate results contain 61 matches and 8 mismatches; single-candidate results contain 11 matches and 11 mismatches. Ambiguous-result counts overlap with agreement/mismatch counts, while empty responses and technical failures do not. Outcome partition: 72 matched (71 exact + 1 normalized-only) + 19 mismatched + 11 empty + 0 technical failures = 102 comparable entries. Invariants: evaluated = single + multi + empty; comparable = evaluated + technical failures; comparable = matched + mismatched + empty + technical failures.
 
 ### Breakdown by grammatical class
 
@@ -124,7 +139,7 @@ Verbal reference patterns are derived from Qurani.ai verb-form tags (canonical f
 
 ## 8. Representative mismatches
 
-Pattern values are omitted from the committed report because redistribution rights for the source annotations and Siwar responses are not confirmed. Generate the local reference and run the benchmark to inspect the exact patterns for each location.
+Pattern values are omitted from the committed report because redistribution rights for the source annotations and Siwar responses are not confirmed. Current code does not retain returned Siwar response values. Generate the local reference and run the benchmark to inspect patterns for each location in memory.
 
 | Word | Ayah | Reference location | Outcome | Explanation |
 |---|---|---|---|---|
@@ -152,8 +167,9 @@ Pattern values are omitted from the committed report because redistribution righ
 - Some Siwar patterns include the definite article or omit vocalization. The conservative normalization does not strip `ال` or add missing vowels, so such representation differences remain mismatches by design.
 - Reference alignment uses conservative orthographic normalization plus documented Uthmani/imla'i exceptions. Any other mismatch stops the local build instead of being silently accepted.
 - The benchmark reports live measurements only when the run type above says Live API run. Offline fixture runs are marked as not live and must not be cited as Siwar results.
+- These historical results come from the original live-proxy runner. The original run did not measure HTTP retries, so its network attempt count is not verified. Cached response rows from that run were removed; current code processes responses in memory only and does not reuse cached responses.
 
-## 10. Conclusions and recommendations
+## 10. Historical conclusions and recommendations
 
 Measured on this sample: 72 of 102 comparable entries (70.59%) matched at least one Siwar pattern after conservative normalization; 71 (69.61%) matched exactly.
 
