@@ -211,7 +211,7 @@ function lexCompare(root, initial) {
     const ids = [...pick.querySelectorAll("input:checked")].map((c) => c.value).slice(0, 4);
     if (!ids.length) { hint(out, "Pick at least one lexicon."); return; }
     const names = Object.fromEntries((await lexicons()).map((l) => [l._id, lexName(l)]));
-    if (!root.isConnected) return;
+    if (!out.isConnected) return;
     remember(q);
     go.disabled = true; out.replaceChildren(el("p", { className: "muted" }, "Asking Siwar..."));
     try {
