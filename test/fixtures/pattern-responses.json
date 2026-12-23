@@ -1,0 +1,30 @@
+{
+  "note": "Synthetic mock responses for offline tests. These are not live Siwar measurements.",
+  "responses": {
+    "الحمد": {
+      "status": 200,
+      "body": [
+        { "pattern": " ", "lemma": "الحمد لله", "lexiconName": "lex-a" },
+        { "pattern": "فَعْل", "lemma": "حَمْد", "lexiconName": "lex-b" },
+        { "pattern": "فَعْل", "lemma": "حَمْد", "lexiconName": "lex-c" },
+        { "pattern": "فَعِلَ", "lemma": "حَمِدَ", "lexiconName": "lex-d" }
+      ]
+    },
+    "العالمين": {
+      "status": 200,
+      "body": [
+        { "pattern": "فَاعَل", "lemma": "عَالَم", "lexiconName": "lex-b" }
+      ]
+    },
+    "نعبد": {
+      "status": 200,
+      "body": [
+        { "pattern": "فَعَلَ", "lemma": "عَبَدَ", "lexiconName": "lex-b" }
+      ]
+    },
+    "لا": {
+      "status": 200,
+      "body": []
+    }
+  }
+}
