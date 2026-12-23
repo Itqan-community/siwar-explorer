@@ -88,6 +88,46 @@ export function sanitizeEndpointUrl(value) {
   }
 }
 
+const HTTP_ERROR_CODES = new Set(["http_error", "server_error", "rate_limited", "request_timeout"]);
+
+// Classify a row by response outcome without treating technical failures as
+// missing candidates. Candidate presence is only evaluated for outcome "ok".
+export function classifyRowStatus(row) {
+  if (!row || row.outcome !== "ok") {
+    if (row?.outcome === "malformed") return "malformed";
+    if ((row?.status || 0) > 0 || HTTP_ERROR_CODES.has(row?.error)) return "http_failure";
+    return "network_failure";
+  }
+  if (row.empty || (row.hitCount || 0) === 0) return "empty";
+  if (row.isRooted === false) return "responded";
+  return row.inAny ? "present" : "missing";
+}
+
+export function rowStatusLabel(row) {
+  const status = classifyRowStatus(row);
+  if (row && row.outcome !== "ok" && row.retriesExhausted) return `${status} (retries exhausted)`;
+  return status;
+}
+
+// Transport statement derived from the actual execution mode. Never includes
+// credentials, full endpoint URLs or query parameters.
+export function transportLimitation({ mode, endpoint, fullResponse = false } = {}) {
+  if (mode === "mocked" || mode === "offline") {
+    return "This report was produced from offline fixtures or mocked responses. No live API measurements were performed.";
+  }
+  if (mode === "direct") {
+    return "Live requests in this run went directly to the official Siwar API using the personal API key and pacing. No proxy was used and no `x-full` header was sent.";
+  }
+  if (mode === "proxy") {
+    const header = fullResponse ? " and `x-full: 1`" : "";
+    if (endpoint === "https://siwar-explorer.itqan.dev") {
+      return `Live requests in this run went through the public project proxy with pacing${header}. Direct \`SIWAR_KEY\` access is covered by mocked tests only.`;
+    }
+    return `Live requests in this run went through a key-injecting proxy endpoint with pacing${header}.`;
+  }
+  return "Transport mode was not recorded in this report.";
+}
+
 function validateCandidates(body) {
   if (!Array.isArray(body)) return "response is not an array";
   for (const [i, item] of body.entries()) {
@@ -174,7 +214,7 @@ export function createClient({
           await sleep(backoff(attempt));
           continue;
         }
-        return { outcome: "api_error", status: 0, error: lastError, attempts };
+        return { outcome: "api_error", status: 0, error: lastError, attempts, retriesExhausted: attempt > 0 };
       }
 
       const status = res.status;
@@ -192,10 +232,10 @@ export function createClient({
           await sleep(Math.min(maxRetryWaitMs, Math.max(0, wait)));
           continue;
         }
-        return { outcome: "api_error", status, error: lastError, attempts };
+        return { outcome: "api_error", status, error: lastError, attempts, retriesExhausted: attempt > 0 };
       }
       if (status < 200 || status >= 300) {
-        return { outcome: "api_error", status, error: "http_error", attempts };
+        return { outcome: "api_error", status, error: "http_error", attempts, retriesExhausted: false };
       }
 
       let body;
@@ -203,24 +243,24 @@ export function createClient({
         body = await res.json();
       } catch (err) {
         const syntax = err instanceof SyntaxError || err?.name === "SyntaxError";
-        if (syntax) return { outcome: "malformed", status, error: "invalid_json", attempts };
+        if (syntax) return { outcome: "malformed", status, error: "invalid_json", attempts, retriesExhausted: false };
         const timeout = err?.name === "TimeoutError" || err?.name === "AbortError";
         lastError = timeout ? "timeout" : "network_error";
         if (attempt < maxRetries) {
           await sleep(backoff(attempt));
           continue;
         }
-        return { outcome: "api_error", status, error: lastError, attempts };
+        return { outcome: "api_error", status, error: lastError, attempts, retriesExhausted: attempt > 0 };
       }
 
       const invalid = validateCandidates(body);
-      if (invalid) return { outcome: "malformed", status, error: invalid, attempts };
-      return { outcome: "ok", status, hits: body, attempts };
+      if (invalid) return { outcome: "malformed", status, error: invalid, attempts, retriesExhausted: false };
+      return { outcome: "ok", status, hits: body, attempts, retriesExhausted: false };
     }
-    return { outcome: "api_error", status: lastStatus, error: lastError, attempts };
+    return { outcome: "api_error", status: lastStatus, error: lastError, attempts, retriesExhausted: false };
   }
 
-  return { mode: effectiveMode, endpoint: sanitizeEndpointUrl(candidateBase), requestRoots };
+  return { mode: effectiveMode, endpoint: sanitizeEndpointUrl(candidateBase), fullResponse: sendFullHeader, requestRoots };
 }
 
 function pct(n, d) {
@@ -238,19 +278,24 @@ export function computeMetrics(
   const rooted = rows.filter((r) => r.isRooted);
   const noRoot = rows.filter((r) => !r.isRooted);
   const valid = (r) => r.outcome === "ok";
+  const evaluatedRooted = rooted.filter(valid);
   const baselineCorrect = rooted.filter((r) => r.baselineExact).length;
   const newCorrect = rooted.filter((r) => r.newExact).length;
-  const inAny = rooted.filter((r) => r.inAny).length;
-  const conditionalNew = rooted.filter((r) => r.inAny && r.newExact).length;
-  const conditionalBaseline = rooted.filter((r) => r.inAny && r.baselineExact).length;
+  const inAny = evaluatedRooted.filter((r) => r.inAny).length;
+  const conditionalNew = evaluatedRooted.filter((r) => r.inAny && r.newExact).length;
+  const conditionalBaseline = evaluatedRooted.filter((r) => r.inAny && r.baselineExact).length;
   const corrected = rooted.filter((r) => !r.baselineExact && r.newExact).length;
   const regressed = rooted.filter((r) => r.baselineExact && !r.newExact).length;
   const unchangedCorrect = rooted.filter((r) => r.baselineExact && r.newExact).length;
   const unchangedIncorrect = rooted.filter((r) => !r.baselineExact && !r.newExact).length;
-  const empty = rooted.filter((r) => valid(r) && r.empty).length;
+  const empty = evaluatedRooted.filter((r) => r.empty).length;
+  const missing = evaluatedRooted.filter((r) => !r.empty && !r.inAny).length;
   const technicalFailures = rooted.filter((r) => !valid(r)).length;
   const apiFailures = rooted.filter((r) => r.outcome === "api_error").length;
   const malformed = rooted.filter((r) => r.outcome === "malformed").length;
+  const httpFailures = rooted.filter((r) => !valid(r) && classifyRowStatus(r) === "http_failure").length;
+  const networkFailures = rooted.filter((r) => !valid(r) && classifyRowStatus(r) === "network_failure").length;
+  const exhaustedRetries = rooted.filter((r) => !valid(r) && r.retriesExhausted).length;
   const ambiguous = rooted.filter((r) => valid(r) && !r.empty && r.newTopTie).length;
   const top3Baseline = rooted.filter((r) => Number.isFinite(r.baselineRank) && r.baselineRank <= 3).length;
   const top3New = rooted.filter((r) => Number.isFinite(r.newRank) && r.newRank <= 3).length;
@@ -292,8 +337,10 @@ export function computeMetrics(
     absolute_improvement_pp: rooted.length
       ? ((100 * (newCorrect - baselineCorrect)) / rooted.length).toFixed(1)
       : "n/a",
+    evaluated_rooted_entries: evaluatedRooted.length,
+    successful_missing_rooted: missing,
     correct_root_present: inAny,
-    correct_root_present_rate: pct(inAny, rooted.length),
+    correct_root_present_rate: pct(inAny, evaluatedRooted.length),
     conditional_new_accuracy: pct(conditionalNew, inAny),
     conditional_baseline_accuracy: pct(conditionalBaseline, inAny),
     corrected,
@@ -303,6 +350,9 @@ export function computeMetrics(
     empty_responses: empty,
     technical_failures: technicalFailures,
     api_failures: apiFailures,
+    http_failures: httpFailures,
+    network_failures: networkFailures,
+    exhausted_retries: exhaustedRetries,
     malformed_responses: malformed,
     ambiguous_results: ambiguous,
     abaa_incorrect_baseline_all: abaaIncorrectBaselineAll,
@@ -364,7 +414,17 @@ async function main() {
     const isRooted = !!w.root;
     const goldKey = foldRoot(w.root || "");
     const outcome = res?.outcome || "api_error";
-    const base = { ...w, isRooted, outcome, hitCount: 0, empty: false };
+    const base = {
+      ...w,
+      isRooted,
+      outcome,
+      hitCount: 0,
+      empty: false,
+      error: res?.error || "",
+      status: res?.status ?? 0,
+      attempts: res?.attempts || 0,
+      retriesExhausted: !!res?.retriesExhausted,
+    };
     if (outcome !== "ok") {
       rows.push({
         ...base,
@@ -414,8 +474,11 @@ async function main() {
   const correctedRows = rows.filter((r) => r.isRooted && !r.baselineExact && r.newExact);
   const regressedRows = rows.filter((r) => r.isRooted && r.baselineExact && !r.newExact);
   const remainingRows = rows.filter((r) => r.isRooted && !r.newExact);
-  const remainingMissing = remainingRows.filter((r) => !r.inAny);
-  const remainingRanking = remainingRows.filter((r) => r.inAny);
+  const remainingEvaluated = remainingRows.filter((r) => r.outcome === "ok");
+  const remainingMissing = remainingEvaluated.filter((r) => !r.empty && !r.inAny);
+  const remainingEmpty = remainingEvaluated.filter((r) => r.empty);
+  const remainingRanking = remainingEvaluated.filter((r) => r.inAny);
+  const remainingFailures = remainingRows.filter((r) => r.outcome !== "ok");
   const isPublicProxy = client.mode === "proxy" && client.endpoint === "https://siwar-explorer.itqan.dev";
   const runType =
     client.mode === "direct"
@@ -423,6 +486,18 @@ async function main() {
       : isPublicProxy
         ? "live API run through the public project proxy, processed in memory."
         : "live API run through a key-injecting proxy endpoint, processed in memory.";
+  let endpointHost = "";
+  try {
+    endpointHost = client.endpoint ? new URL(client.endpoint).hostname : "";
+  } catch {
+    endpointHost = "";
+  }
+  const isLocalEndpoint = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(endpointHost);
+  const transportNote = transportLimitation({
+    mode: client.mode === "proxy" && isLocalEndpoint ? "mocked" : client.mode,
+    endpoint: client.endpoint,
+    fullResponse: client.fullResponse,
+  });
   const runDate = new Date().toISOString();
   const nodeVersion = process.version;
 
@@ -456,10 +531,10 @@ Most frequent root among the returned candidates, counted after folding hamza/al
 
 Only the query word and the returned candidate objects \`{ root, lemma, lexiconName }\` are used. The function never receives the gold root, verse id, row id, or any lookup table. There is no word-specific rule and \`ء ب ء\` is not blacklisted. For each candidate, the score is the sum of:
 
-- **Lemma compatibility:** exact match after normalization and shadda preservation: +100 for 4+ letters, +60 for 3 letters; skeleton match (shadda ignored): +80 for 4+ letters, +45 for 3 letters, +25 for shorter; single-word containment with at least 3 letters on the shorter side: +55; otherwise 25 * ordered LCS ratio.
-- **Root coverage:** +60 * (matched radicals / root length). Strong radicals must appear in order in the query. An absent weak radical (ا/و/ي) gets half credit. Adjacent repeated radicals (gemination) may share one surface letter. Hamza (ء) is not treated as a weak letter.
+- **Lemma compatibility:** exact match after normalization and shadda preservation: +100 for 4+ letters, +60 for 3 letters; skeleton match (shadda ignored): +80 for 4+ letters, +45 for 3 letters, +25 for shorter; single-word containment with at least 3 letters on the shorter side: +55; otherwise 25 * ordered LCS ratio. A candidate with a valid root but a blank or whitespace-only lemma stays eligible and gets no lemma bonus. Missing or non-string lemma fields are rejected as malformed.
+- **Root coverage:** +60 * (matched radicals / root length). Strong radicals must appear in order in the query. An absent weak radical (ا/و/ي) gets half credit; final alef maqsura (ى) folds to ي before the weak-letter check. Adjacent repeated radicals (gemination) may share one surface letter. All hamza variants (ء أ إ آ) are treated as strong radicals, not weak alef forms. Tatweel and zero-width presentation characters are removed before counting radicals.
 - **Multi-word lemma penalty:** -80 when a single-token query has a multi-word lemma (compounds and phrases are penalized, not removed).
-- **Single-word lemma bonus:** +5 for a single-token lemma.
+- **Single-word lemma bonus:** +5 for a non-empty single-token lemma.
 - **Shadda mismatch penalty:** -20 when the lemma has shadda and the query does not.
 - **Evidence:** +1.5 * min(distinct lexicons, 3) + 0.5 * min(raw candidate count, 5), capped at 7 so frequency cannot override linguistic compatibility.
 
@@ -472,20 +547,24 @@ Candidates are grouped by folded root; a group takes its best candidate score pl
 | Total reference entries | ${m.total_reference_entries} | ${m.total_reference_entries} |
 | Distinct (word, root) pairs | ${m.distinct_pairs} | ${m.distinct_pairs} |
 | Rooted comparable entries | ${m.comparable_rooted_entries} | ${m.comparable_rooted_entries} |
+| Evaluated rooted entries (successful responses) | ${m.evaluated_rooted_entries} | ${m.evaluated_rooted_entries} |
 | Entries with no applicable root | ${m.no_root_entries} | ${m.no_root_entries} |
 | Unique query words | ${m.unique_query_words} | ${m.unique_query_words} |
 | Actual HTTP attempts (including retries) | ${m.http_attempts} | ${m.http_attempts} |
 | Retry attempts | ${m.retry_attempts} | ${m.retry_attempts} |
 | Top-1 accuracy on rooted entries | ${m.baseline_correct}/${m.rooted_denominator} (${m.baseline_top1_accuracy}) | ${m.new_correct}/${m.rooted_denominator} (${m.new_top1_accuracy}) |
 | Absolute improvement | - | ${m.absolute_improvement_pp} percentage points |
-| Correct root present among candidates | ${m.correct_root_present}/${m.rooted_denominator} (${m.correct_root_present_rate}) | same candidates |
+| Correct root present among evaluated responses | ${m.correct_root_present}/${m.evaluated_rooted_entries} (${m.correct_root_present_rate}) | same candidates |
 | Conditional top-1 when correct root is present | ${m.conditional_baseline_accuracy} | ${m.conditional_new_accuracy} |
 | Top-3 accuracy | ${m.baseline_top3_accuracy} | ${m.new_top3_accuracy} |
 | Mean Reciprocal Rank (MRR) | ${m.baseline_mrr} | ${m.new_mrr} |
-| Empty responses | ${m.empty_responses} | ${m.empty_responses} |
-| Technical failures (API + malformed) | ${m.technical_failures} | ${m.technical_failures} |
+| Successful empty responses | ${m.empty_responses} | ${m.empty_responses} |
+| Technical failures (not evaluated) | ${m.technical_failures} | ${m.technical_failures} |
 | — API failures | ${m.api_failures} | ${m.api_failures} |
+| — HTTP failures | ${m.http_failures} | ${m.http_failures} |
+| — Network failures | ${m.network_failures} | ${m.network_failures} |
 | — Malformed responses | ${m.malformed_responses} | ${m.malformed_responses} |
+| — Exhausted retries (subset of failures) | ${m.exhausted_retries} | ${m.exhausted_retries} |
 | Ambiguous top score (tie at rank 1) | - | ${m.ambiguous_results} |
 | \`ء ب ء\` as an incorrect winner (all ${m.distinct_pairs} pairs) | ${m.abaa_incorrect_baseline_all} | ${m.abaa_incorrect_new_all} |
 | \`ء ب ء\` as an incorrect winner (rooted entries only) | ${m.abaa_incorrect_baseline_rooted} | ${m.abaa_incorrect_new_rooted} |
@@ -505,8 +584,9 @@ Of ${m.no_root_total} pairs without a reference root, ${m.no_root_with_candidate
 
 ### Denominators
 
-- Top-1 accuracy, conditional accuracy, Top-3 and MRR use rooted comparable entries (${m.rooted_denominator}) as denominator. Conditional accuracy uses entries where the folded correct root appears in the candidates (${m.correct_root_present}).
-- Empty responses and technical failures are subsets of rooted entries. API failures and malformed responses are subsets of technical failures.
+- Top-1 accuracy, Top-3 and MRR use all rooted comparable entries (${m.rooted_denominator}) as denominator. Technical failures stay in this denominator as not correct and are never excluded to inflate accuracy. The unchanged-incorrect count includes unevaluated technical failures so the prediction-change counts sum to the rooted denominator.
+- Candidate presence and conditional accuracy are evaluated only on successful responses (${m.evaluated_rooted_entries}); technical failures are never treated as evidence that the correct root was absent. Conditional accuracy uses successful responses where the folded correct root appears in the candidates (${m.correct_root_present}).
+- Successful empty responses and technical failures are subsets of rooted entries. HTTP failures, network failures and malformed responses are subsets of technical failures; exhausted retries are a subset of technical failures.
 - Ambiguous results are rooted non-empty entries where the top two re-ranked roots have the same score.
 - The \`ء ب ء\` all-pairs count follows the historical report: any pair whose winner is \`ء ب ء\` and is not a correct rooted prediction, including no-root pairs.
 - Zero-denominator rates are reported as n/a.
@@ -521,17 +601,26 @@ ${regressedRows.length ? "| Word | Gold root | Baseline top root | Re-ranked top
 
 ## Remaining incorrect predictions
 
-Of the ${remainingRows.length} rooted entries where the re-ranked top root is still incorrect, ${remainingMissing.length} do not contain the correct root in the API candidates (or returned no hits), and ${remainingRanking.length} contain the correct root but another candidate scored higher.
+Of the ${remainingRows.length} rooted entries where the re-ranked top root is still incorrect, ${remainingMissing.length} received a successful non-empty response that did not contain the correct root, ${remainingEmpty.length} received a successful empty response, ${remainingRanking.length} contain the correct root but another candidate scored higher, and ${remainingFailures.length} could not be evaluated because of technical failures (${m.http_failures} HTTP failures, ${m.network_failures} network failures, ${m.malformed_responses} malformed responses; ${m.exhausted_retries} exhausted their retries).
 
-| Word | Gold root | Re-ranked top root | Correct root in candidates | Hits |
-|---|---|---|---:|---:|
-${remainingRows.map((r) => `| ${r.text} | ${r.root} | ${r.newTop || "-"} | ${r.inAny ? "yes" : "no"} | ${r.hitCount} |`).join("\n")}
+| Word | Gold root | Re-ranked top root | Status | Correct root in candidates | Hits |
+|---|---|---|---|---|---:|
+${remainingRows.map((r) => {
+  const evaluated = r.outcome === "ok";
+  const present = evaluated ? (r.inAny ? "yes" : "no") : "not evaluated";
+  return `| ${r.text} | ${r.root} | ${r.newTop || "-"} | ${rowStatusLabel(r)} | ${present} | ${r.hitCount} |`;
+}).join("\n")}
 
 ## Per word
 
-| Word | Gold root | Baseline top root | Re-ranked top root | Hits | Baseline correct | Re-ranked correct | Correct root in candidates |
-|---|---|---|---:|---|---|---|---|
-${rows.map((r) => `| ${r.text} | ${r.root || "-"} | ${r.baselineTop || "-"} | ${r.newTop || "-"} | ${r.hitCount} | ${r.isRooted ? (r.baselineExact ? "yes" : "no") : "n/a"} | ${r.isRooted ? (r.newExact ? "yes" : "no") : "n/a"} | ${r.isRooted ? (r.inAny ? "yes" : "no") : "n/a"} |`).join("\n")}
+| Word | Gold root | Baseline top root | Re-ranked top root | Hits | Baseline correct | Re-ranked correct | Correct root in candidates | Status |
+|---|---|---|---:|---|---|---|---|---|
+${rows.map((r) => {
+  const evaluated = r.outcome === "ok";
+  const correctCell = (value) => (r.isRooted ? (evaluated ? (value ? "yes" : "no") : "n/a") : "n/a");
+  const candidateCell = r.isRooted ? (evaluated ? (r.inAny ? "yes" : "no") : "n/a") : "n/a";
+  return `| ${r.text} | ${r.root || "-"} | ${r.baselineTop || "-"} | ${r.newTop || "-"} | ${r.hitCount} | ${correctCell(r.baselineExact)} | ${correctCell(r.newExact)} | ${candidateCell} | ${rowStatusLabel(r)} |`;
+}).join("\n")}
 
 ## Reproduction
 
@@ -542,14 +631,16 @@ ${rows.map((r) => `| ${r.text} | ${r.root || "-"} | ${r.baselineTop || "-"} | ${
 ## Limitations
 
 - No independent held-out reference sample was available or evaluated. The result is a development-set measurement, not independent validation.
-- A re-ranking algorithm cannot recover a missing candidate. ${remainingMissing.length} remaining rooted entries do not contain the correct root in the API response at all.
+- A re-ranking algorithm cannot recover a missing candidate. ${remainingMissing.length} remaining rooted entries received a successful non-empty response that did not contain the correct root in the API candidates.
+- ${remainingEmpty.length} remaining rooted entries received a successful empty response with no candidates.
 - ${remainingRanking.length} remaining rooted entries contain the correct root but another candidate scored higher. These are ranking ties or near-ties where the unvocalized surface form cannot distinguish an absent weak radical (ا/و/ي) or its order; the lemma and capped evidence signals then select another candidate.
+- ${remainingFailures.length} remaining rooted entries could not be evaluated because of technical failures (${m.http_failures} HTTP failures, ${m.network_failures} network failures, ${m.malformed_responses} malformed responses; ${m.exhausted_retries} exhausted their retries). They are kept in the accuracy denominator.
 - The gold sample is ${m.comparable_rooted_entries} rooted entries from three verse groups. It is not the full Quran, and the reported rate is not a Quran-wide accuracy claim.
 - The rules were developed on this small benchmark. No word-specific rules or root lookup table were added, but there is no independent held-out dataset, so the result is a development-set measurement.
 - Ranking weights were chosen by hand as linguistic heuristics on this development set; they were not frozen or validated on an independent sample.
 - Two-letter unvocalized forms and homographs can leave legitimate ties. Ties are resolved deterministically by score, frequency, lexicon count, folded root key, then original root string.
 - The re-ranker does not abstain when no candidate is correct. It selects the best available candidate whenever candidates exist.
-- Live requests in this run went through the public project proxy with pacing and \`x-full: 1\`. Direct \`SIWAR_KEY\` access is covered by mocked tests only.
+- ${transportNote}
 `;
   const outPath = process.env.ROOT_REPORT_PATH || fileURLToPath(new URL("./REPORT.md", import.meta.url));
   writeFileSync(outPath, md);

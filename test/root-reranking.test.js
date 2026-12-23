@@ -23,6 +23,9 @@ import {
   resolveClientConfig,
   createClient,
   AuthError,
+  classifyRowStatus,
+  rowStatusLabel,
+  transportLimitation,
   DEFAULT_BASE_URL,
 } from "../benchmark/run.mjs";
 
@@ -437,6 +440,61 @@ test("credentials_ProxyModeNeverReceivesKey", async () => {
   assert.ok(!JSON.stringify(r).includes("SECRET"));
 });
 
+// ---- CodeRabbit regression fixes
+test("arabic_PresentationCharactersDoNotAffectRootCoverageOrScores", () => {
+  const plain = "ك ت ب";
+  const decorated = "كـ تـ بـ";
+  const zeroWidth = "ك\u200D ت\u200B ب\uFEFF";
+  const base = scoreCandidate("كتب", c(plain, "كتب", "L"));
+  const tatweel = scoreCandidate("كتب", c(decorated, "كتب", "L"));
+  const zw = scoreCandidate("كتب", c(zeroWidth, "كتب", "L"));
+  assert.equal(rootCoverage("كتب", plain), 1);
+  assert.equal(rootCoverage("كتب", decorated), 1);
+  assert.equal(rootCoverage("كتب", zeroWidth), 1);
+  assert.deepEqual(tatweel, base);
+  assert.deepEqual(zw, base);
+  assert.deepEqual(scoreCandidate("كـتـب", c(plain, "كتب", "L")), base);
+  assert.equal(pickTopRoot([c(decorated, "كتب", "L"), c("ك ت م", "كتب", "L")], "كتب"), decorated);
+});
+test("arabic_HamzaVariantsAndAlefMaqsuraHaveEquivalentCoverage", () => {
+  for (const q of ["اله", "نعبد", "قل", "كفوا"]) {
+    assert.equal(rootCoverage(q, "ء ل ه"), rootCoverage(q, "أ ل ه"));
+    assert.equal(rootCoverage(q, "س ء ل"), rootCoverage(q, "س أ ل"));
+    assert.equal(rootCoverage(q, "ء ح د"), rootCoverage(q, "أ ح د"));
+    assert.equal(rootCoverage(q, "ء ح د"), rootCoverage(q, "إ ح د"));
+    assert.equal(rootCoverage(q, "ء ح د"), rootCoverage(q, "آ ح د"));
+    assert.equal(rootCoverage(q, "ح ي ي"), rootCoverage(q, "ح ى ي"));
+    assert.equal(rootCoverage(q, "ق ي ل"), rootCoverage(q, "ق ى ل"));
+  }
+  const right = scoreCandidate("احد", c("ء ح د", "أحد", "L"));
+  const variant = scoreCandidate("احد", c("أ ح د", "أحد", "L"));
+  assert.equal(right.score, variant.score);
+  // Surface-word normalization keeps alef maqsura distinct from ya.
+  assert.notEqual(normalizeWord("ألحى"), normalizeWord("الحي"));
+});
+test("rerank_BlankLemmaKeepsValidRootWithoutBonus", () => {
+  const empty = c("ق و ل", "", "L1");
+  const spaces = c("ق و ل", "   ", "L1");
+  assert.ok(scoreCandidate("قل", empty));
+  assert.ok(scoreCandidate("قل", spaces));
+  assert.deepEqual(scoreCandidate("قل", empty), scoreCandidate("قل", spaces));
+  assert.equal(pickTopRoot([empty], "قل"), "ق و ل");
+  assert.equal(pickTopRoot([spaces], "قل"), "ق و ل");
+  const mixed = [empty, c("ء ب ء", "قال", "L2"), c("ء ب ء", "قال", "L3")];
+  const ranked = rankRoots(mixed, "قل");
+  assert.equal(ranked[0].root, "ق و ل");
+  assert.deepEqual(new Set(ranked.map((r) => r.root)), new Set(["ق و ل", "ء ب ء"]));
+  assert.equal(scoreCandidate("قل", { root: "ق و ل", lexiconName: "L" }), null);
+  assert.equal(scoreCandidate("قل", { root: "ق و ل", lemma: null, lexiconName: "L" }), null);
+});
+test("api_BlankLemmaIsAcceptedAsValidCandidate", async () => {
+  const client = proxyClient(async () => response(200, [c("ق و ل", "")]));
+  const r = await client.requestRoots("قل");
+  assert.equal(r.outcome, "ok");
+  assert.equal(r.hits.length, 1);
+  assert.equal(r.hits[0].lemma, "");
+});
+
 // ---- metrics
 test("metrics_ZeroDenominatorsAreReportedAsNa", () => {
   const m = computeMetrics([], { totalReferenceEntries: 0, httpAttempts: 0, uniqueQueryWords: 0 });
@@ -519,6 +577,134 @@ test("metrics_TechnicalFailuresEmptyAndAmbiguous", () => {
   assert.equal(m.malformed_responses, 1);
   assert.equal(m.technical_failures, 2);
   assert.equal(m.ambiguous_results, 1);
+});
+test("metrics_MixedPopulationsKeepFailuresOutOfAbsentEvidence", () => {
+  const row = (over) => ({
+    text: "w",
+    root: "r",
+    isRooted: true,
+    outcome: "ok",
+    hitCount: 1,
+    empty: false,
+    baselineExact: false,
+    newExact: false,
+    inAny: false,
+    baselineTop: "",
+    newTop: "",
+    baselineRank: Infinity,
+    newRank: Infinity,
+    newTopTie: false,
+    selectedRoot: "",
+    status: 200,
+    error: "",
+    retriesExhausted: false,
+    ...over,
+  });
+  const rows = [
+    row({ inAny: true, newExact: true, baselineRank: 2, newRank: 1 }),
+    row({ inAny: false }),
+    row({ hitCount: 0, empty: true }),
+    row({ outcome: "api_error", status: 503, error: "server_error", attempts: 3, retriesExhausted: true }),
+    row({ outcome: "api_error", status: 0, error: "network_error", attempts: 3, retriesExhausted: true }),
+    row({ outcome: "malformed", status: 200, error: "invalid_json", attempts: 1 }),
+  ];
+  const m = computeMetrics(rows, { totalReferenceEntries: 6, httpAttempts: 9, retryAttempts: 5 });
+  assert.equal(m.comparable_rooted_entries, 6);
+  assert.equal(m.evaluated_rooted_entries, 3);
+  assert.equal(m.correct_root_present, 1);
+  assert.equal(m.correct_root_present_rate, "33.3%");
+  assert.equal(m.new_correct, 1);
+  assert.equal(m.new_top1_accuracy, "16.7%");
+  assert.equal(m.technical_failures, 3);
+  assert.equal(m.api_failures, 2);
+  assert.equal(m.http_failures, 1);
+  assert.equal(m.network_failures, 1);
+  assert.equal(m.malformed_responses, 1);
+  assert.equal(m.exhausted_retries, 2);
+  assert.equal(m.empty_responses, 1);
+  assert.equal(m.successful_missing_rooted, 1);
+  assert.equal(m.conditional_new_accuracy, "100.0%");
+  assert.equal(m.corrected + m.regressed + m.unchanged_correct + m.unchanged_incorrect, m.rooted_denominator);
+});
+test("metrics_AllFailuresReportEvaluatedDenominatorsAsNa", () => {
+  const row = (over) => ({
+    text: "w",
+    root: "r",
+    isRooted: true,
+    outcome: "api_error",
+    hitCount: 0,
+    empty: false,
+    baselineExact: false,
+    newExact: false,
+    inAny: false,
+    baselineTop: "",
+    newTop: "",
+    baselineRank: Infinity,
+    newRank: Infinity,
+    newTopTie: false,
+    selectedRoot: "",
+    status: 0,
+    error: "network_error",
+    retriesExhausted: true,
+    ...over,
+  });
+  const m = computeMetrics([row(), row({ status: 500, error: "server_error" })], { totalReferenceEntries: 2 });
+  assert.equal(m.evaluated_rooted_entries, 0);
+  assert.equal(m.correct_root_present_rate, "n/a");
+  assert.equal(m.conditional_new_accuracy, "n/a");
+  assert.equal(m.conditional_baseline_accuracy, "n/a");
+  assert.equal(m.new_top1_accuracy, "0.0%");
+  assert.equal(m.technical_failures, 2);
+  assert.equal(m.http_failures, 1);
+  assert.equal(m.network_failures, 1);
+  assert.equal(m.exhausted_retries, 2);
+});
+test("metrics_ClassifiesSuccessfulAndFailedOutcomesSeparately", () => {
+  assert.equal(classifyRowStatus({ outcome: "ok", empty: false, hitCount: 3, isRooted: true, inAny: true }), "present");
+  assert.equal(classifyRowStatus({ outcome: "ok", empty: false, hitCount: 3, isRooted: true, inAny: false }), "missing");
+  assert.equal(classifyRowStatus({ outcome: "ok", empty: true, hitCount: 0, isRooted: true }), "empty");
+  assert.equal(classifyRowStatus({ outcome: "api_error", status: 503, error: "server_error" }), "http_failure");
+  assert.equal(classifyRowStatus({ outcome: "api_error", status: 0, error: "network_error" }), "network_failure");
+  assert.equal(classifyRowStatus({ outcome: "malformed", error: "invalid_json" }), "malformed");
+  assert.equal(rowStatusLabel({ outcome: "api_error", status: 503, error: "server_error", retriesExhausted: true }), "http_failure (retries exhausted)");
+});
+test("report_TransportLimitationMatchesExecutionMode", () => {
+  const direct = transportLimitation({ mode: "direct", endpoint: DEFAULT_BASE_URL, fullResponse: false });
+  assert.match(direct, /directly to the official Siwar API/);
+  assert.match(direct, /personal API key/);
+  assert.doesNotMatch(direct, /public project proxy/);
+  assert.match(direct, /no `x-full` header/);
+  const publicProxy = transportLimitation({ mode: "proxy", endpoint: "https://siwar-explorer.itqan.dev", fullResponse: true });
+  assert.match(publicProxy, /public project proxy/);
+  assert.match(publicProxy, /`x-full: 1`/);
+  const keyProxy = transportLimitation({ mode: "proxy", endpoint: "https://proxy.test", fullResponse: true });
+  assert.match(keyProxy, /key-injecting proxy endpoint/);
+  assert.doesNotMatch(keyProxy, /public project proxy/);
+  const mocked = transportLimitation({ mode: "mocked", endpoint: "http://127.0.0.1:1234", fullResponse: true });
+  assert.match(mocked, /No live API measurements/);
+  assert.doesNotMatch(mocked, /x-full: 1/);
+  const offline = transportLimitation({ mode: "offline" });
+  assert.match(offline, /offline fixtures or mocked responses/);
+});
+test("transport_DirectModeDoesNotSendXFullHeader", async () => {
+  let seen;
+  const client = createClient({
+    mode: "direct",
+    baseUrl: DEFAULT_BASE_URL,
+    apiKey: "SECRET",
+    fetchImpl: async (url, init) => {
+      seen = { url, init };
+      return response(200, []);
+    },
+    sleep: async () => {},
+  });
+  const r = await client.requestRoots("مالك");
+  assert.equal(r.outcome, "ok");
+  assert.equal(seen.init.headers["x-full"], undefined);
+  assert.equal(client.fullResponse, false);
+  const note = transportLimitation({ mode: client.mode, endpoint: client.endpoint, fullResponse: client.fullResponse });
+  assert.doesNotMatch(note, /x-full: 1/);
+  assert.doesNotMatch(note, /public project proxy/);
 });
 
 // ---- CLI/report contains no persisted response values

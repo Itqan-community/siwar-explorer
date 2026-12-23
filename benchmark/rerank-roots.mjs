@@ -26,6 +26,13 @@ const SHADDA = "\u0651";
 const TATWEEL = /\u0640/g;
 const ZERO_WIDTH = /[\u200B-\u200D\uFEFF]/g;
 const COMBINING_MARK = /\p{M}/u;
+const HAMZA_STRONG = new Set(["\u0621", "\u0623", "\u0625", "\u0622"]);
+
+// Remove presentation-only characters: tatweel, zero-width marks and NFC.
+function stripPresentation(value) {
+  if (typeof value !== "string") return "";
+  return value.normalize("NFC").replace(TATWEEL, "").replace(ZERO_WIDTH, "");
+}
 
 // Fold presentation variants only. Meaningful consonant identity is preserved.
 // Alef maqsura (ى) is kept distinct for word/lemma comparison because it can
@@ -43,10 +50,8 @@ function foldRootArabic(value) {
 }
 
 function baseNormalize(value) {
-  if (typeof value !== "string") return "";
-  let s = value.normalize("NFC").trim();
+  let s = stripPresentation(value).trim();
   if (!s) return "";
-  s = s.replace(TATWEEL, "").replace(ZERO_WIDTH, "");
   s = s.replace(DIACRITICS, "");
   s = foldArabic(s);
   return s.replace(/\s+/g, " ").trim();
@@ -54,10 +59,8 @@ function baseNormalize(value) {
 
 // Normalization that keeps shadda visible so gemination can be compared.
 function shaddaNormalize(value) {
-  if (typeof value !== "string") return "";
-  let s = value.normalize("NFC").trim();
+  let s = stripPresentation(value).trim();
   if (!s) return "";
-  s = s.replace(TATWEEL, "").replace(ZERO_WIDTH, "");
   let out = "";
   for (const ch of s) {
     if (ch === SHADDA) {
@@ -121,13 +124,14 @@ function lcsLength(a, b) {
 }
 
 // Ordered root-letter coverage of query by root. Strong radicals must appear
-// in order. Weak radicals (ا و ي) that are absent get half credit. Adjacent
-// repeated radicals may share one surface occurrence (gemination). Hamza ء is
-// kept separate before folding so it is not treated as a droppable weak alef.
+// in order. Weak radicals (ا و ي, including final ى after folding to ي) that
+// are absent get half credit. Adjacent repeated radicals may share one surface
+// occurrence (gemination). All hamza variants (ء أ إ آ) are kept strong before
+// folding so they are not treated as droppable weak alef forms.
 export function rootCoverage(query, root) {
-  const rootRaw = typeof root === "string" ? root.normalize("NFC").replace(DIACRITICS, "").replace(/\s+/g, "") : "";
+  const rootRaw = stripPresentation(root).replace(DIACRITICS, "").replace(/\s+/g, "");
   if (!rootRaw) return 0;
-  const variants = wordVariants(query);
+  const variants = wordVariants(stripPresentation(query).replace(DIACRITICS, ""));
   if (!variants.length) return 0;
   let best = 0;
   for (const variant of variants) {
@@ -145,10 +149,10 @@ function coverageAgainst(query, rootRaw) {
   let prevRootChar = null;
   let prevMatched = false;
   for (const raw of rootChars) {
-    const isHamza = raw === "\u0621";
+    const isHamza = HAMZA_STRONG.has(raw);
     const ch = foldArabic(raw);
-    const weak = !isHamza && (ch === "\u0627" || ch === "\u0648" || ch === "\u064A");
     const folded = foldRootArabic(ch);
+    const weak = !isHamza && (folded === "\u0627" || folded === "\u0648" || folded === "\u064A");
     // Find the next matching query letter.
     let found = -1;
     for (let j = cursor; j < queryChars.length; j++) {
@@ -185,15 +189,16 @@ function coverageAgainst(query, rootRaw) {
 // explainable diagnostics; the ranking function does not use a gold root.
 export function scoreCandidate(query, candidate) {
   if (!candidate || typeof candidate.root !== "string" || !candidate.root.trim()) return null;
-  if (typeof candidate.lemma !== "string" || !candidate.lemma.trim()) return null;
+  if (typeof candidate.lemma !== "string") return null;
   const queryBase = baseNormalize(query);
   const queryShadda = shaddaNormalize(query);
   const lemmaBase = baseNormalize(candidate.lemma);
   const lemmaShadda = shaddaNormalize(candidate.lemma);
   const queryHasShadda = queryShadda.includes(SHADDA);
   const lemmaHasShadda = lemmaShadda.includes(SHADDA);
-  const multiWord = lemmaBase.includes(" ");
-  const singleWord = !multiWord;
+  const hasLemma = lemmaBase.length > 0;
+  const multiWord = hasLemma && lemmaBase.includes(" ");
+  const singleWord = hasLemma && !multiWord;
 
   const qVariants = wordVariants(queryBase);
   const lVariants = wordVariants(lemmaBase);
