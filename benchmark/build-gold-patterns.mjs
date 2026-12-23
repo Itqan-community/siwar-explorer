@@ -11,8 +11,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const DEFAULT_VERSES = ["1:1-7", "2:3", "2:255", "61:1-4", "94:5-8", "110:1-3", "112:1-4"];
 export const DEFAULT_QURANI_BASE_URL = "https://api.qurani.ai";
+export const MAQAM_COMMIT = "2e52c1354a901e998a311c94f43d14c99f467f6f";
 export const DEFAULT_MAQAM_CSV_URL =
-  "https://raw.githubusercontent.com/CAMeL-Lab/MAQAM-Quranic-Corpus/main/data/MAQAM%20Dataset.csv";
+  `https://raw.githubusercontent.com/CAMeL-Lab/MAQAM-Quranic-Corpus/${MAQAM_COMMIT}/data/MAQAM%20Dataset.csv`;
 export const JOINED_TOKEN_LOCATION = "61:2:1";
 export const DEFAULT_QURANI_WORD_PATH = "/gw/qh/v1/morphology/word/{surah}:{ayah}:{position}";
 
@@ -61,15 +62,7 @@ export function classifyReferenceSource(baseUrl = DEFAULT_QURANI_BASE_URL, { sou
   } catch {
     throw new Error("Invalid QURANI_BASE_URL");
   }
-  const isOfficialUrl =
-    u.protocol === "https:" &&
-    u.hostname === "api.qurani.ai" &&
-    u.port === "" &&
-    (u.pathname === "/" || u.pathname === "") &&
-    !u.username &&
-    !u.password &&
-    !u.search &&
-    !u.hash;
+  const isOfficialUrl = u.href === new URL(DEFAULT_QURANI_BASE_URL).href;
   let kind;
   if (sourceKind !== null && sourceKind !== undefined && sourceKind !== "") {
     if (!["official", "custom", "mocked"].includes(sourceKind)) {
@@ -485,6 +478,7 @@ export function buildGoldDataset(
     verses = DEFAULT_VERSES,
     sourceBaseUrl = DEFAULT_QURANI_BASE_URL,
     sourceKind = null,
+    csvSource = "unspecified",
     expectedCounts = null,
     resolvedExpectedCounts = null,
   } = {},
@@ -541,8 +535,10 @@ export function buildGoldDataset(
       expected_verse_word_count_source: EXPECTED_VERSE_WORD_COUNT_SOURCE,
       retrieved: retrieved || new Date().toISOString().slice(0, 10),
       verses,
-      word_text_source:
-        "MAQAM Dataset (CC BY 4.0, https://github.com/CAMeL-Lab/MAQAM-Quranic-Corpus), Tanzil imla'i word spelling and location alignment; Tanzil text is CC BY 3.0",
+      maqam_commit: csvSource === "pinned" ? MAQAM_COMMIT : null,
+      word_text_source: csvSource === "pinned"
+        ? "MAQAM Dataset © 2026 New York University Abu Dhabi (CC BY 4.0, https://github.com/CAMeL-Lab/MAQAM-Quranic-Corpus, https://aclanthology.org/2026.arabicnlp-main.11/), selected imla'i words and locations. Tanzil text © Tanzil Project (CC BY 3.0, https://tanzil.net)."
+        : `MAQAM-format input (${csvSource}), origin and licence unverified.`,
       derivation_rules: {
         nominal: "If a Sarf tag starts with 'وزن الكلمة:' use its value verbatim as the reference pattern.",
         verb: "Use the Sarf verb-form tag (فN). If it starts with 'باب فَعَل/فَعِل/فَعُل' derive the canonical form I pattern فَعَلَ/فَعِلَ/فَعُلَ; otherwise take the pattern before ' (' and before '-', e.g. أَفْعَلَ, فَعَّلَ, اسْتَفْعَلَ.",
@@ -694,6 +690,7 @@ async function main() {
     verses,
     sourceBaseUrl: baseUrl,
     sourceKind,
+    csvSource: csvPath ? "custom file" : process.env.MAQAM_CSV_URL ? "custom URL" : "pinned",
     expectedCounts,
     resolvedExpectedCounts,
   });

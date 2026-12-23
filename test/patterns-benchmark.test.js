@@ -20,6 +20,8 @@ import {
   sanitizeEndpointUrl,
 } from "../benchmark/run-patterns.mjs";
 import {
+  DEFAULT_MAQAM_CSV_URL,
+  MAQAM_COMMIT,
   EXPECTED_VERSE_WORD_COUNTS,
   alignmentKey,
   buildGoldDataset,
@@ -989,6 +991,8 @@ test("builder_CliEndToEndOfflineWithMockQuraniServerAndMockedProvenance", async 
       },
     });
     const ds = JSON.parse(readFileSync(outPath, "utf8"));
+    assert.equal(ds.meta.maqam_commit, null);
+    assert.match(ds.meta.word_text_source, /custom file/);
     assert.equal(ds.entries.length, 2);
     assert.deepEqual(ds.entries[0].reference_patterns, ["افْع"]);
     assert.equal(ds.entries[0].source_word_uthmani, "ٱلرَّحۡمَٰنِ");
@@ -1078,6 +1082,7 @@ test("patterns_metrics_NetworkRequestsCountRetriesAndFailuresWithSeparateUniqueQ
     client,
   });
   assert.equal(calls, 2);
+  assert.equal(r.meta.retries, 1);
   assert.equal(r.meta.network_requests, 2, "429 plus success is two HTTP attempts");
   assert.equal(r.meta.unique_query_words, 1, "repeated query is one unique query");
   assert.equal(r.rows[0].outcome, "matched_exact");
@@ -1103,6 +1108,7 @@ test("patterns_metrics_NetworkRequestsCountRetriesAndFailuresWithSeparateUniqueQ
   });
   assert.equal(failCalls, 3, "initial attempt plus two retries");
   assert.equal(failed.meta.network_requests, 3);
+  assert.equal(failed.meta.retries, 2);
   assert.equal(failed.meta.unique_query_words, 1);
   assert.equal(failed.metrics.population.technical_failures, 2);
 });
@@ -1535,5 +1541,52 @@ test("patterns_reports_DoNotClaimIndividualPatternInspection", async () => {
     assert.ok(!/can be inspected by running/i.test(text));
     assert.ok(!/inspect the exact patterns for each location/i.test(text));
     assert.ok(!/run the benchmark to inspect/i.test(text));
+  }
+});
+
+test("MAQAM uses an immutable revision and only the pinned CSV carries its attribution", async () => {
+  assert.match(MAQAM_COMMIT, /^[a-f0-9]{40}$/);
+  assert.equal(DEFAULT_MAQAM_CSV_URL,
+    `https://raw.githubusercontent.com/CAMeL-Lab/MAQAM-Quranic-Corpus/${MAQAM_COMMIT}/data/MAQAM%20Dataset.csv`);
+  for (const csvSource of ["pinned", "custom file", "custom URL", "unspecified"]) {
+    const dataset = buildGoldDataset([], { csvSource });
+    const pinned = csvSource === "pinned";
+    assert.equal(dataset.meta.maqam_commit, pinned ? MAQAM_COMMIT : null);
+    const r = await runBenchmark({ dataset, client: createFixtureClient({ responses: {} }), mode: "fixture" });
+    assert.equal(r.meta.retries, 0);
+    const report = renderReport(r);
+    assert.equal(report.includes(MAQAM_COMMIT), pinned);
+    assert.equal(report.includes("New York University Abu Dhabi"), pinned);
+    assert.match(report, /HTTP retries: 0/);
+  }
+});
+
+test("an incomplete CLI run preserves the last Markdown report", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "patterns-incomplete-"));
+  const report = join(dir, "PATTERNS-REPORT.md");
+  const runner = join(dir, "run-patterns.mjs");
+  const gold = join(dir, "gold.json");
+  const server = createServer((req, res) => res.writeHead(400).end());
+  try {
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    writeFileSync(runner, readFileSync(new URL("../benchmark/run-patterns.mjs", import.meta.url)));
+    writeFileSync(report, "previous report");
+    const env = {
+      SIWAR_BASE_URL: `http://127.0.0.1:${server.address().port}`,
+      GOLD_PATTERNS: gold,
+      PATTERN_RESULTS: join(dir, "results.json"),
+    };
+    for (const entries of [[], [{ word: "كتب", reference_patterns: ["فعل"] }]]) {
+      writeFileSync(gold, JSON.stringify({ entries }));
+      await assert.rejects(promisify(execFile)(process.execPath, [runner], { env }), /Incomplete live run/);
+      assert.equal(readFileSync(report, "utf8"), "previous report");
+      const { meta, metrics } = JSON.parse(readFileSync(env.PATTERN_RESULTS));
+      assert.equal(meta.network_requests, entries.length);
+      assert.equal(metrics.population.technical_failures, entries.length);
+      assert.ok(Number.isFinite(Date.parse(meta.environment.started_at)));
+    }
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

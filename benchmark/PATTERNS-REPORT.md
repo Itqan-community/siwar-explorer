@@ -1,8 +1,6 @@
 # Siwar `public/pattern` vs Quranic word patterns
 
-**Run type:** Historical live API run (live-proxy)
-
-**Historical status:** These results come from the original live-proxy run, before the CodeRabbit response-retention and HTTP-attempt-count corrections. They are not a new live run. Do not cite the historical network request count as verified: retries were not measured in that run. The cached response rows used for an earlier recalculation were deleted and are not used by the current code.
+**Run type:** Live API run (live-proxy)
 
 ## 1. Objective
 
@@ -10,14 +8,16 @@ Measure how often the Siwar API endpoint `GET /api/v1/external/public/pattern` r
 
 ## 2. Reference source and licence
 
+- **Reference source kind:** official (official)
 - **Reference:** Qurani.ai (Misraj AI) word-level morphology API, Sarf tags
 - **Endpoint / location scheme:** `https://api.qurani.ai/gw/qh/v1/morphology/word/{surah}:{ayah}:{position}`
 - **Documentation:** https://qurani.ai/en/docs/1-general-apis/morphology/Get_Word_Morphological_Analysis_v1_morphology_word__location__get
 - **Licence:** Misraj Non-Commercial License (NCL) (https://qurani.ai/en/terms)
 - **Official NCL text:** https://github.com/misraj-ai/quranhub/blob/main/LICENSE
 - **Attribution:** Morphology annotations: Qurani.ai / Misraj AI (https://qurani.ai). Data used for non-commercial research and benchmark purposes under the Misraj Non-Commercial License. This repository's MIT licence does not replace the data licence.
-- **Word spelling and location alignment:** MAQAM Dataset (CC BY 4.0, https://github.com/CAMeL-Lab/MAQAM-Quranic-Corpus), Tanzil imla'i word spelling and location alignment; Tanzil text is CC BY 3.0
-- **Snapshot date:** 2026-12-21
+- **Word spelling and location alignment:** MAQAM Dataset © 2026 New York University Abu Dhabi (CC BY 4.0, https://github.com/CAMeL-Lab/MAQAM-Quranic-Corpus, https://aclanthology.org/2026.arabicnlp-main.11/), selected imla'i words and locations. Tanzil text © Tanzil Project (CC BY 3.0, https://tanzil.net).
+- **MAQAM commit:** 2e52c1354a901e998a311c94f43d14c99f467f6f
+- **Snapshot date:** 2026-12-23
 
 The reference is a small, traceable excerpt of Qurani.ai word-level morphology annotations. Qurani.ai is published under the Misraj Non-Commercial License (NCL); the repository MIT licence does not replace that data licence. Qurani.ai exposes an explicit `وزن الكلمة` tag for many nominals and a `فN` verb-form tag for verbs. Verb patterns are derived from the verb-form tag using the rules in `benchmark/.local/gold-patterns.json`; nominal patterns are taken verbatim from the `وزن الكلمة` tag. No reference annotation was edited or invented.
 
@@ -35,7 +35,8 @@ The full reference snapshot is **not committed**. The official terms do not clea
 - Empty responses: 11
 - Technical failures: 0
 - Comparable entries with ambiguous reference (more than one pattern): 0
-- Historical unique query words sent to Siwar: 92. Historical HTTP attempt count: not measured (retries were not tracked in the original run; repeated words were cached in memory then). Current code counts every fetch attempt and does not retain or persist response values.
+- HTTP retries: 0
+- Unique query words sent to Siwar: 92; HTTP attempts counted (all fetches including retries and failures): 92. Identical query words are grouped in memory and processed once; response values are not cached or persisted.
 - Alignment verification: 173 checked; missing locations: 0; duplicate locations: 0; misaligned locations: 0; documented orthographic exceptions: 5; segmentation exceptions: 1
 
 ## 4. Methodology
@@ -45,7 +46,7 @@ The full reference snapshot is **not committed**. The official terms do not clea
 - Credential safety: direct key mode and proxy mode are separate. Setting both `SIWAR_KEY` and `SIWAR_BASE_URL`, or sending an API key to a custom base URL, is rejected before any request. Direct mode does not follow redirects.
 - Accepted orthographic alignment exceptions: 1:1:3 (ٱلرَّحۡمَٰنِ): Uthmani dagger alef is not represented in the imla'i query word; 1:3:1 (ٱلرَّحۡمَٰنِ): Uthmani dagger alef is not represented in the imla'i query word; 2:3:5 (ٱلصَّلَوٰةَ): Uthmani rasm writes waw where imla'i writes alif (الصلاة); 2:255:3 (إِلَٰهَ): Uthmani dagger alef is not represented in the imla'i query word; 94:8:1 (وَإِلَىٰ): Uthmani dagger alef is not represented in the imla'i query word.
 - Exceptional segmentation: 61:2:1: MAQAM imla'i token joins two words and cannot be queried as one word; dropped before querying.
-- MAQAM query words and Qurani.ai Uthmani words are checked at every location. Missing, duplicate or misaligned locations stop the local build. Only documented Uthmani/imla'i orthographic differences are accepted; they are recorded in local metadata.
+- MAQAM query words and reference-source Uthmani words are checked at every location. Missing, duplicate or misaligned locations stop the local build. Only documented Uthmani/imla'i orthographic differences are accepted; they are recorded in local metadata.
 - The query word is the unvocalized imla'i word from the reference token. Entries without a comparable reference pattern are not queried.
 - Attached prefixes, suffixes, and the definite article are kept as written in the query word; the Uthmani source word is preserved separately in the local `gold-patterns.json`. Uthmani spelling is not sent to Siwar.
 - Every response is an array of `{ pattern, lemma, lexiconName }` objects as defined by Siwar's OpenAPI spec. Whitespace-only patterns are counted as blank and ignored for matching; duplicates are collapsed for comparison but counted.
@@ -54,9 +55,7 @@ The full reference snapshot is **not committed**. The official terms do not clea
 - Live responses are processed in memory only. Returned patterns, lemmas, and candidate sets are never written to local JSON or reused across runs. The results JSON stores only aggregate metrics, reference locations, and non-reconstructable diagnostics.
 - HTTP request counts count every actual fetch attempt, including retries and failed attempts. `unique_query_words` counts distinct grouped query words and is separate from the HTTP attempt count.
 - A matched entry counts as agreement if the reference pattern equals at least one returned pattern. Multiple returned patterns from different lexicons/lemmas are evaluated in memory; ambiguity is reported, not hidden, and response values are not persisted.
-- **Historical run methodology:** the original live-proxy run cached per-query responses in memory and wrote response rows locally; retries were not counted. Those cached response rows were deleted and are not used by the current code.
-- Denominators: Headline agreement, mismatch, empty-response, and technical-failure rates use comparable_entries as denominator. Evaluated entries = single + multi + empty. Comparable entries = evaluated + technical failures. Comparable entries = matched + mismatched + empty + technical failures. Single-candidate agreement uses single_candidate_entries (successfully evaluated entries with exactly one distinct non-blank returned pattern); multi-candidate agreement uses multi_candidate_entries (two or more). Zero-denominator rates are n/a.
-- Reference builder validation: expected per-verse word counts come from a documented table independently checked against Quran.com imla'i text, or from supplied `GOLD_EXPECTED_COUNTS` for other selections. Reversed or empty verse selections fail before any network request or output write. Non-official `QURANI_BASE_URL` endpoints are labelled custom or mocked and never attributed to Qurani.ai.
+- Denominators: Headline agreement, mismatch, empty-response, and technical-failure rates use comparable_entries as denominator. Evaluated entries = single + multi + empty. Comparable entries = evaluated + technical failures. Comparable entries = matched + mismatched + empty + technical failures. Single-candidate agreement uses single_candidate_entries (successfully evaluated entries with exactly one distinct non-blank returned pattern); multi-candidate agreement uses multi_candidate_entries (two or more). Zero-denominator rates are null (n/a).
 
 ## 5. Normalization and matching rules
 
@@ -69,9 +68,9 @@ The full reference snapshot is **not committed**. The official terms do not clea
 
 ## 6. Execution environment and reproduction commands
 
-- Node.js: v24.22.2
+- Run started (UTC): 2026-12-23T09:40:14.271Z
+- Node.js: v22.23.5
 - Endpoint base: `https://siwar-explorer.itqan.dev`
-- Historical recalculation note: these results were recalculated from cached live-proxy response rows after an earlier normalization correction; no new SIWAR requests were made then. Those cached response files were removed and current code does not read cached responses.
 - Generate the local reference snapshot (not committed; needs network):
 
 ```bash
@@ -87,14 +86,15 @@ SIWAR_KEY=<your key> node benchmark/run-patterns.mjs
 - Reproduce through the project's public Siwar proxy (no key in the shell):
 
 ```bash
-SIWAR_BASE_URL=https://siwar-explorer.itqan.dev node benchmark/run-patterns.mjs
+env -u SIWAR_KEY SIWAR_BASE_URL=https://siwar-explorer.itqan.dev node benchmark/run-patterns.mjs
 ```
 
 - Outputs: `benchmark/.local/pattern-results.json` (gitignored; aggregate metrics and non-reconstructable diagnostics only, with no returned patterns, lemmas, or candidate sets) and `benchmark/PATTERNS-REPORT.md`.
+- The CLI preserves the previous report if there are technical failures, no comparable entries or no HTTP attempts.
 - Optional environment variables: `SIWAR_PACING_MS` (default 1200), `SIWAR_TIMEOUT_MS` (30000), `SIWAR_MAX_RETRIES` (2), `SIWAR_RETRY_BASE_MS` (1000), `SIWAR_MAX_RETRY_WAIT_MS` (30000), `GOLD_PATTERNS` (local reference path), `PATTERN_RESULTS` (local results path).
 - Automated tests use mocked/fixture responses and need no key: `npm test`.
 
-## 7. Historical benchmark results (do not cite attempt counts as verified)
+## 7. Actual benchmark results
 
 | Measure | Count | Rate (denominator = comparable entries) |
 |---|---:|---:|
@@ -167,9 +167,8 @@ Pattern values are omitted from the committed report because redistribution righ
 - Some Siwar patterns include the definite article or omit vocalization. The conservative normalization does not strip `ال` or add missing vowels, so such representation differences remain mismatches by design.
 - Reference alignment uses conservative orthographic normalization plus documented Uthmani/imla'i exceptions. Any other mismatch stops the local build instead of being silently accepted.
 - The benchmark reports live measurements only when the run type above says Live API run. Offline fixture runs are marked as not live and must not be cited as Siwar results.
-- These historical results come from the original live-proxy runner. The original run did not measure HTTP retries, so its network attempt count is not verified. Cached response rows from that run were removed; current code processes responses in memory only and does not reuse cached responses.
 
-## 10. Historical conclusions and recommendations
+## 10. Conclusions and recommendations
 
 Measured on this sample: 72 of 102 comparable entries (70.59%) matched at least one Siwar pattern after conservative normalization; 71 (69.61%) matched exactly.
 

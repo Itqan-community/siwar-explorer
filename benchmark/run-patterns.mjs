@@ -403,6 +403,7 @@ export async function runBenchmark({
   const rows = new Array(dataset.entries.length);
   const groups = new Map();
   let networkCalls = 0;
+  let retries = 0;
   let requestedQueries = 0;
 
   dataset.entries.forEach((entry, index) => {
@@ -445,6 +446,7 @@ export async function runBenchmark({
     requestedQueries++;
     const attempts = Number.isInteger(response?.attempts) && response.attempts >= 0 ? response.attempts : 1;
     networkCalls += attempts;
+    retries += Math.max(0, attempts - 1);
     for (const { index, base, refs } of group) {
       rows[index] = sanitizeRow(evaluateEntry(base, refs, response));
     }
@@ -469,6 +471,7 @@ export async function runBenchmark({
       attribution: dataset.meta?.attribution ?? null,
       retrieved: dataset.meta?.retrieved ?? null,
       verses: dataset.meta?.verses ?? [],
+      maqam_commit: dataset.meta?.maqam_commit ?? null,
       word_text_source: dataset.meta?.word_text_source ?? null,
       derivation_rules: dataset.meta?.derivation_rules ?? {},
       dataset_notes: dataset.meta?.notes ?? [],
@@ -480,6 +483,7 @@ export async function runBenchmark({
         node: process.version,
       },
       network_requests: networkCalls,
+      retries,
       unique_query_words: requestedQueries,
       response_retention: "none: live responses processed in memory only",
     },
@@ -656,6 +660,7 @@ export function renderReport(results) {
   }
   lines.push(`- **Attribution:** ${meta.attribution || (officialReference ? "unknown" : "not verified")}`);
   lines.push(`- **Word spelling and location alignment:** ${meta.word_text_source || "unknown"}`);
+  if (meta.maqam_commit) lines.push(`- **MAQAM commit:** ${meta.maqam_commit}`);
   lines.push(`- **Snapshot date:** ${meta.retrieved || "unknown"}`);
   lines.push("");
   if (officialReference) {
@@ -680,6 +685,7 @@ export function renderReport(results) {
   lines.push(`- Empty responses: ${p.empty_responses}`);
   lines.push(`- Technical failures: ${p.technical_failures}`);
   lines.push(`- Comparable entries with ambiguous reference (more than one pattern): ${p.ambiguous_reference_entries}`);
+  lines.push(`- HTTP retries: ${meta.retries ?? "n/a"}`);
   lines.push(`- Unique query words sent to Siwar: ${meta.unique_query_words ?? "n/a"}; HTTP attempts counted (all fetches including retries and failures): ${meta.network_requests ?? "n/a"}. Identical query words are grouped in memory and processed once; response values are not cached or persisted.`);
   if (meta.alignment) {
     const al = meta.alignment;
@@ -721,6 +727,7 @@ export function renderReport(results) {
   lines.push("");
   lines.push("## 6. Execution environment and reproduction commands");
   lines.push("");
+  if (live && meta.environment.started_at) lines.push(`- Run started (UTC): ${meta.environment.started_at}`);
   lines.push(`- Node.js: ${meta.environment.node || "unknown"}`);
   lines.push(`- Endpoint base: \`${endpoint}\``);
   lines.push("- Generate the local reference snapshot (not committed; needs network):");
@@ -738,10 +745,11 @@ export function renderReport(results) {
   lines.push("- Reproduce through the project's public Siwar proxy (no key in the shell):");
   lines.push("");
   lines.push("```bash");
-  lines.push("SIWAR_BASE_URL=https://siwar-explorer.itqan.dev node benchmark/run-patterns.mjs");
+  lines.push("env -u SIWAR_KEY SIWAR_BASE_URL=https://siwar-explorer.itqan.dev node benchmark/run-patterns.mjs");
   lines.push("```");
   lines.push("");
   lines.push("- Outputs: `benchmark/.local/pattern-results.json` (gitignored; aggregate metrics and non-reconstructable diagnostics only, with no returned patterns, lemmas, or candidate sets) and `benchmark/PATTERNS-REPORT.md`.");
+  lines.push("- The CLI preserves the previous report if there are technical failures, no comparable entries or no HTTP attempts.");
   lines.push("- Optional environment variables: `SIWAR_PACING_MS` (default 1200), `SIWAR_TIMEOUT_MS` (30000), `SIWAR_MAX_RETRIES` (2), `SIWAR_RETRY_BASE_MS` (1000), `SIWAR_MAX_RETRY_WAIT_MS` (30000), `GOLD_PATTERNS` (local reference path), `PATTERN_RESULTS` (local results path).");
   lines.push("- Automated tests use mocked/fixture responses and need no key: `npm test`.");
   lines.push("");
@@ -860,6 +868,7 @@ async function main() {
     mode: config.mode === "direct" ? "live-direct" : "live-proxy",
     environment: {
       endpoint: sanitizeEndpointUrl(config.baseUrl),
+      started_at: new Date().toISOString(),
       auth_mode: config.mode === "direct" ? "api_key_header" : "proxy_injected_key",
     },
   });
@@ -867,7 +876,6 @@ async function main() {
   const reportUrl = new URL("./PATTERNS-REPORT.md", import.meta.url);
   mkdirSync(dirname(resultsPath), { recursive: true });
   writeFileSync(resultsPath, JSON.stringify(results, null, 2) + "\n");
-  writeFileSync(reportUrl, renderReport(results));
   const m = results.metrics;
   console.log(`Comparable entries: ${m.population.comparable_entries}`);
   console.log(`Normalized agreement: ${m.agreement.normalized_matches} (${pct(m.agreement.normalized_agreement_rate)})`);
@@ -875,6 +883,10 @@ async function main() {
   console.log(`Mismatches: ${m.agreement.mismatch_count}; empty: ${m.api.empty_responses}; technical failures: ${m.population.technical_failures}`);
   console.log(`Unique query words: ${results.meta.unique_query_words}; HTTP attempts: ${results.meta.network_requests}`);
   console.log("Results contain aggregate metrics and non-reconstructable diagnostics only; no Siwar response values are persisted.");
+  if (m.population.technical_failures || !m.population.comparable_entries || !results.meta.network_requests) {
+    throw new Error("Incomplete live run. Local diagnostics saved, Markdown report unchanged.");
+  }
+  writeFileSync(reportUrl, renderReport(results));
   console.log(`Wrote ${resultsPath} and benchmark/PATTERNS-REPORT.md`);
 }
 
