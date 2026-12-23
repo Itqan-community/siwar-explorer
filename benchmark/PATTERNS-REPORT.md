@@ -26,6 +26,7 @@ The full reference snapshot is **not committed**. The official terms do not clea
 ## 3. Dataset composition
 
 - Verses: 1:1-7, 2:3, 2:255, 61:1-4, 94:5-8, 110:1-3, 112:1-4
+- Expected word counts per verse: 1:1=4 (documented_default), 1:2=4 (documented_default), 1:3=2 (documented_default), 1:4=3 (documented_default), 1:5=4 (documented_default), 1:6=3 (documented_default), 1:7=9 (documented_default), 2:3=8 (documented_default), 2:255=50 (documented_default), 61:1=11 (documented_default), 61:2=8 (documented_default), 61:3=9 (documented_default), 61:4=11 (documented_default), 94:5=4 (documented_default), 94:6=4 (documented_default), 94:7=3 (documented_default), 94:8=3 (documented_default), 110:1=5 (documented_default), 110:2=7 (documented_default), 110:3=7 (documented_default), 112:1=4 (documented_default), 112:2=2 (documented_default), 112:3=4 (documented_default), 112:4=5 (documented_default)
 - Total reference entries: 173
 - Entries with a comparable reference pattern: 102
 - Excluded entries (no applicable pattern): 71 (nominal: 39, other: 32)

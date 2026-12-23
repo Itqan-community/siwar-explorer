@@ -471,6 +471,8 @@ export async function runBenchmark({
       attribution: dataset.meta?.attribution ?? null,
       retrieved: dataset.meta?.retrieved ?? null,
       verses: dataset.meta?.verses ?? [],
+      expected_verse_word_counts: dataset.meta?.expected_verse_word_counts ?? {},
+      expected_verse_word_count_sources: dataset.meta?.expected_verse_word_count_sources ?? {},
       maqam_commit: dataset.meta?.maqam_commit ?? null,
       word_text_source: dataset.meta?.word_text_source ?? null,
       derivation_rules: dataset.meta?.derivation_rules ?? {},
@@ -636,6 +638,14 @@ export function renderReport(results) {
   const sourceUrl = officialReference
     ? meta.source_url || "unknown"
     : sanitizeEndpointUrl(meta.source_url) ?? "unknown";
+  const expectedCounts = meta.expected_verse_word_counts ?? {};
+  const expectedSources = meta.expected_verse_word_count_sources ?? {};
+  const expectedVerses = [...new Set([...Object.keys(expectedCounts), ...Object.keys(expectedSources)])];
+  const expectedSummary = expectedVerses.length
+    ? expectedVerses
+        .map((verse) => `${verse}=${expectedCounts[verse] ?? "unknown"} (${expectedSources[verse] ?? "unknown"})`)
+        .join(", ")
+    : "unknown";
 
   const lines = [];
   lines.push("# Siwar `public/pattern` vs Quranic word patterns");
@@ -676,6 +686,7 @@ export function renderReport(results) {
   lines.push("## 3. Dataset composition");
   lines.push("");
   lines.push(`- Verses: ${meta.verses.length ? meta.verses.join(", ") : "unknown"}`);
+  lines.push(`- Expected word counts per verse: ${expectedSummary}`);
   lines.push(`- Total reference entries: ${p.total_reference_entries}`);
   lines.push(`- Entries with a comparable reference pattern: ${p.comparable_entries}`);
   lines.push(`- Excluded entries (no applicable pattern): ${p.excluded_entries} (${Object.entries(p.excluded_by_class).map(([k, v]) => `${k}: ${v}`).join(", ") || "none"})`);

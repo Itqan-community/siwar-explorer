@@ -1590,3 +1590,111 @@ test("an incomplete CLI run preserves the last Markdown report", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---- expected word count metadata propagation and reporting
+
+async function runExpectedReport({ meta = {}, entries = [entry("1:1:1", "و1", ["فَعْل"])], client = fakeClient({ "و1": items("فَعْل") }) } = {}) {
+  const ds = dataset(entries);
+  Object.assign(ds.meta, meta);
+  return runBenchmark({
+    dataset: ds,
+    client,
+    pacingMs: 0,
+    mode: "fixture",
+    environment: { endpoint: "fixture", auth_mode: "none" },
+  });
+}
+
+test("patterns_expectedWordCounts_PropagatedIntoResultsMetadata", async () => {
+  const expected_verse_word_counts = { "1:1": 4 };
+  const expected_verse_word_count_sources = { "1:1": "documented_default" };
+  const r = await runExpectedReport({ meta: { expected_verse_word_counts, expected_verse_word_count_sources } });
+  assert.deepEqual(r.meta.expected_verse_word_counts, expected_verse_word_counts);
+  assert.deepEqual(r.meta.expected_verse_word_count_sources, expected_verse_word_count_sources);
+});
+
+test("patterns_report_DisplaysExpectedWordCountsImmediatelyAfterVerses", async () => {
+  const r = await runExpectedReport({
+    meta: {
+      verses: ["1:1-2"],
+      expected_verse_word_counts: { "1:1": 4, "1:2": 4 },
+      expected_verse_word_count_sources: { "1:1": "documented_default", "1:2": "supplied" },
+    },
+  });
+  const lines = renderReport(r).split("\n");
+  const versesIndex = lines.findIndex((line) => line === "- Verses: 1:1-2");
+  assert.ok(versesIndex >= 0, "verses line must be present");
+  assert.equal(
+    lines[versesIndex + 1],
+    "- Expected word counts per verse: 1:1=4 (documented_default), 1:2=4 (supplied)",
+  );
+});
+
+test("patterns_report_MissingExpectedMetadataFallsBackToUnknown", async () => {
+  const r = await runExpectedReport();
+  assert.deepEqual(r.meta.expected_verse_word_counts, {});
+  assert.deepEqual(r.meta.expected_verse_word_count_sources, {});
+  const lines = renderReport(r).split("\n");
+  const versesIndex = lines.findIndex((line) => line.startsWith("- Verses:"));
+  assert.equal(lines[versesIndex + 1], "- Expected word counts per verse: unknown");
+
+  const legacy = { ...r, meta: { ...r.meta } };
+  delete legacy.meta.expected_verse_word_counts;
+  delete legacy.meta.expected_verse_word_count_sources;
+  assert.ok(renderReport(legacy).includes("\n- Expected word counts per verse: unknown\n"));
+});
+
+for (const [name, meta, expected] of [
+  [
+    "documented_default",
+    { expected_verse_word_counts: { "1:1": 4 }, expected_verse_word_count_sources: { "1:1": "documented_default" } },
+    "1:1=4 (documented_default)",
+  ],
+  [
+    "supplied",
+    { expected_verse_word_counts: { "1:1": 4 }, expected_verse_word_count_sources: { "1:1": "supplied" } },
+    "1:1=4 (supplied)",
+  ],
+  [
+    "override",
+    { expected_verse_word_counts: { "1:1": 4 }, expected_verse_word_count_sources: { "1:1": "override" } },
+    "1:1=4 (override)",
+  ],
+  [
+    "mixed_sources",
+    {
+      expected_verse_word_counts: { "1:1": 4, "1:2": 4, "1:3": 2 },
+      expected_verse_word_count_sources: { "1:1": "documented_default", "1:2": "supplied", "1:3": "override" },
+    },
+    "1:1=4 (documented_default), 1:2=4 (supplied), 1:3=2 (override)",
+  ],
+  [
+    "missing_per_verse_value",
+    {
+      expected_verse_word_counts: { "1:1": 4, "1:2": 4 },
+      expected_verse_word_count_sources: { "1:1": "documented_default", "1:2": "override", "1:3": "supplied" },
+    },
+    "1:1=4 (documented_default), 1:2=4 (override), 1:3=unknown (supplied)",
+  ],
+]) {
+  test(`patterns_report_ExpectedCountSource_${name}`, async () => {
+    const r = await runExpectedReport({ meta });
+    assert.ok(renderReport(r).includes(`- Expected word counts per verse: ${expected}`));
+  });
+}
+
+test("patterns_report_DeterministicRenderingWithExpectedWordCounts", async () => {
+  const meta = {
+    verses: ["1:1-2"],
+    expected_verse_word_counts: { "1:1": 4, "1:2": 4 },
+    expected_verse_word_count_sources: { "1:1": "documented_default", "1:2": "override" },
+  };
+  const entries = [entry("1:1:1", "و1", ["فَعْل"]), entry("1:2:1", "و2", ["فَعِل"])];
+  const client = fakeClient({ "و1": items("فَعْل"), "و2": items("فَعِل") });
+  const r1 = await runExpectedReport({ meta, entries, client });
+  const r2 = await runExpectedReport({ meta, entries, client });
+  assert.deepEqual(r1, r2);
+  const report1 = renderReport(r1);
+  assert.equal(report1, renderReport(r2));
+  assert.equal(report1.split("- Expected word counts per verse:").length - 1, 1);
+});
