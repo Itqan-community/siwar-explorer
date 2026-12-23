@@ -125,9 +125,10 @@ function lcsLength(a, b) {
 
 // Ordered root-letter coverage of query by root. Strong radicals must appear
 // in order. Weak radicals (ا و ي, including final ى after folding to ي) that
-// are absent get half credit. Adjacent repeated radicals may share one surface
-// occurrence (gemination). All hamza variants (ء أ إ آ) are kept strong before
-// folding so they are not treated as droppable weak alef forms.
+// are absent get half credit. Adjacent repeated radicals compare by radical
+// key: folded non-hamza spelling, but raw hamza so ء is not a repeated ا.
+// All hamza variants (ء أ إ آ) stay strong before folding so they are not
+// treated as droppable weak alef forms.
 export function rootCoverage(query, root) {
   const rootRaw = stripPresentation(root).replace(DIACRITICS, "").replace(/\s+/g, "");
   if (!rootRaw) return 0;
@@ -146,12 +147,13 @@ function coverageAgainst(query, rootRaw) {
   const queryChars = [...foldRootArabic(query)];
   let cursor = 0;
   let matched = 0;
-  let prevRootChar = null;
+  let prevKey = null;
   let prevMatched = false;
   for (const raw of rootChars) {
     const isHamza = HAMZA_STRONG.has(raw);
     const ch = foldArabic(raw);
     const folded = foldRootArabic(ch);
+    const key = isHamza ? raw : folded;
     const weak = !isHamza && (folded === "\u0627" || folded === "\u0648" || folded === "\u064A");
     // Find the next matching query letter.
     let found = -1;
@@ -165,22 +167,22 @@ function coverageAgainst(query, rootRaw) {
       matched += 1;
       cursor = found + 1;
       prevMatched = true;
-      prevRootChar = raw;
+      prevKey = key;
       continue;
     }
     // Gemination: a repeated radical can be represented by the same surface letter.
-    if (raw === prevRootChar && prevMatched) {
+    if (key === prevKey && prevMatched) {
       matched += 1;
       continue;
     }
     if (weak) {
       matched += 0.5;
       prevMatched = false;
-      prevRootChar = raw;
+      prevKey = key;
       continue;
     }
     prevMatched = false;
-    prevRootChar = raw;
+    prevKey = key;
   }
   return matched / rootChars.length;
 }

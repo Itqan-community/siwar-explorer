@@ -92,10 +92,13 @@ const HTTP_ERROR_CODES = new Set(["http_error", "server_error", "rate_limited", 
 
 // Classify a row by response outcome without treating technical failures as
 // missing candidates. Candidate presence is only evaluated for outcome "ok".
+// A 2xx status with a body-transfer error is a network failure, not HTTP.
 export function classifyRowStatus(row) {
   if (!row || row.outcome !== "ok") {
     if (row?.outcome === "malformed") return "malformed";
-    if ((row?.status || 0) > 0 || HTTP_ERROR_CODES.has(row?.error)) return "http_failure";
+    const status = row?.status || 0;
+    const non2xx = status > 0 && (status < 200 || status >= 300);
+    if (non2xx || HTTP_ERROR_CODES.has(row?.error)) return "http_failure";
     return "network_failure";
   }
   if (row.empty || (row.hitCount || 0) === 0) return "empty";
@@ -109,11 +112,25 @@ export function rowStatusLabel(row) {
   return status;
 }
 
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+function endpointHostname(endpoint) {
+  try {
+    return endpoint ? new URL(endpoint).hostname : "";
+  } catch {
+    return "";
+  }
+}
+
 // Transport statement derived from the actual execution mode. Never includes
-// credentials, full endpoint URLs or query parameters.
+// credentials, full endpoint URLs or query parameters. A loopback endpoint is
+// a local proxy, not proof of mock data; only explicit --simulated runs are mocked.
 export function transportLimitation({ mode, endpoint, fullResponse = false } = {}) {
-  if (mode === "mocked" || mode === "offline") {
-    return "This report was produced from offline fixtures or mocked responses. No live API measurements were performed.";
+  if (mode === "mocked") {
+    return "This report was produced from simulated responses returned by an explicit mock data source. No live API measurements were performed.";
+  }
+  if (mode === "offline") {
+    return "This report was produced from offline fixtures. No live API measurements were performed.";
   }
   if (mode === "direct") {
     return "Live requests in this run went directly to the official Siwar API using the personal API key and pacing. No proxy was used and no `x-full` header was sent.";
@@ -123,7 +140,10 @@ export function transportLimitation({ mode, endpoint, fullResponse = false } = {
     if (endpoint === "https://siwar-explorer.itqan.dev") {
       return `Live requests in this run went through the public project proxy with pacing${header}. Direct \`SIWAR_KEY\` access is covered by mocked tests only.`;
     }
-    return `Live requests in this run went through a key-injecting proxy endpoint with pacing${header}.`;
+    if (LOCAL_HOSTS.has(endpointHostname(endpoint))) {
+      return `Requests in this run went through a local development proxy endpoint with pacing${header}. Upstream provenance is not verified.`;
+    }
+    return `Requests in this run went through a custom key-injecting proxy endpoint with pacing${header}. Upstream provenance is not verified.`;
   }
   return "Transport mode was not recorded in this report.";
 }
@@ -381,6 +401,11 @@ async function main() {
     return n;
   };
   const config = resolveClientConfig(process.env);
+  // Explicit opt-in for local tests that return simulated responses.
+  const simulated = process.argv.slice(2).includes("--simulated");
+  if (simulated && config.mode !== "proxy") {
+    throw new Error("--simulated requires proxy mode with an explicit SIWAR_BASE_URL.");
+  }
   const client = createClient({
     mode: config.mode,
     baseUrl: config.baseUrl,
@@ -480,21 +505,18 @@ async function main() {
   const remainingRanking = remainingEvaluated.filter((r) => r.inAny);
   const remainingFailures = remainingRows.filter((r) => r.outcome !== "ok");
   const isPublicProxy = client.mode === "proxy" && client.endpoint === "https://siwar-explorer.itqan.dev";
-  const runType =
-    client.mode === "direct"
+  const isLocalProxy = client.mode === "proxy" && LOCAL_HOSTS.has(endpointHostname(client.endpoint));
+  const runType = simulated
+    ? "simulated-data run through an explicit mock endpoint, processed in memory."
+    : client.mode === "direct"
       ? "live API run against the official Siwar API (direct key mode), processed in memory."
       : isPublicProxy
         ? "live API run through the public project proxy, processed in memory."
-        : "live API run through a key-injecting proxy endpoint, processed in memory.";
-  let endpointHost = "";
-  try {
-    endpointHost = client.endpoint ? new URL(client.endpoint).hostname : "";
-  } catch {
-    endpointHost = "";
-  }
-  const isLocalEndpoint = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(endpointHost);
+        : isLocalProxy
+          ? "proxy run through a local development proxy endpoint, processed in memory."
+          : "proxy run through a custom key-injecting proxy endpoint, processed in memory.";
   const transportNote = transportLimitation({
-    mode: client.mode === "proxy" && isLocalEndpoint ? "mocked" : client.mode,
+    mode: simulated ? "mocked" : client.mode,
     endpoint: client.endpoint,
     fullResponse: client.fullResponse,
   });
@@ -511,7 +533,7 @@ Gold roots: ${gold.source}. Verses: ${gold.verses.join(", ")}. ${distinct.length
 - **Node.js:** ${nodeVersion}
 - **Endpoint:** \`${client.endpoint || "unknown"}\`
 
-**Data policy:** live responses are not saved and no response cache is used. This report contains only aggregate metrics, reference words and roots from \`gold-roots.json\`, and the top-ranked root label selected for each word. Returned lemmas, full candidate lists, raw response bodies and individual candidate details are not written.
+**Data policy:** ${simulated ? "simulated" : "live"} responses are not saved and no response cache is used. This report contains only aggregate metrics, reference words and roots from \`gold-roots.json\`, and the top-ranked root label selected for each word. Returned lemmas, full candidate lists, raw response bodies and individual candidate details are not written.
 
 ## Objective
 

@@ -391,6 +391,107 @@ test("api_AuthErrorNotRetried", async () => {
   await assert.rejects(() => client.requestRoots("مالك"), (err) => err instanceof AuthError && err.status === 401);
   assert.equal(calls, 1);
 });
+test("api_BodyTransferFailuresAfter200StayNetworkFailuresAndRetry", async () => {
+  for (const [makeError, expectedError] of [
+    [() => new TypeError("body read failed"), "network_error"],
+    [() => new DOMException("body timeout", "TimeoutError"), "timeout"],
+  ]) {
+    let calls = 0;
+    const client = proxyClient(
+      async () => {
+        calls += 1;
+        return {
+          status: 200,
+          headers: { get: () => null },
+          json: async () => {
+            throw makeError();
+          },
+        };
+      },
+      { maxRetries: 2 },
+    );
+    const r = await client.requestRoots("مالك");
+    assert.equal(r.outcome, "api_error");
+    assert.equal(r.status, 200);
+    assert.equal(r.error, expectedError);
+    assert.equal(r.attempts, 3);
+    assert.equal(calls, 3);
+    assert.equal(r.retriesExhausted, true);
+    assert.equal(classifyRowStatus(r), "network_failure");
+    assert.equal(rowStatusLabel(r), "network_failure (retries exhausted)");
+  }
+});
+test("api_HttpStatusLifecycleClassification", async () => {
+  for (const status of [401, 403]) {
+    let calls = 0;
+    const client = proxyClient(
+      async () => {
+        calls += 1;
+        return response(status, {});
+      },
+      { maxRetries: 2 },
+    );
+    await assert.rejects(() => client.requestRoots("مالك"), (err) => err instanceof AuthError && err.status === status);
+    assert.equal(calls, 1);
+  }
+  for (const status of [400, 404]) {
+    let calls = 0;
+    const client = proxyClient(
+      async () => {
+        calls += 1;
+        return response(status, {});
+      },
+      { maxRetries: 2 },
+    );
+    const r = await client.requestRoots("مالك");
+    assert.equal(r.outcome, "api_error");
+    assert.equal(r.status, status);
+    assert.equal(r.error, "http_error");
+    assert.equal(r.attempts, 1);
+    assert.equal(calls, 1);
+    assert.equal(classifyRowStatus(r), "http_failure");
+  }
+  const transient = [
+    [408, "request_timeout"],
+    [429, "rate_limited"],
+    [500, "server_error"],
+    [502, "server_error"],
+    [503, "server_error"],
+    [504, "server_error"],
+  ];
+  for (const [status, error] of transient) {
+    let calls = 0;
+    const client = proxyClient(
+      async () => {
+        calls += 1;
+        return response(status, {});
+      },
+      { maxRetries: 2 },
+    );
+    const r = await client.requestRoots("مالك");
+    assert.equal(r.outcome, "api_error");
+    assert.equal(r.status, status);
+    assert.equal(r.error, error);
+    assert.equal(r.attempts, 3);
+    assert.equal(calls, 3);
+    assert.equal(r.retriesExhausted, true);
+    assert.equal(classifyRowStatus(r), "http_failure");
+    assert.equal(rowStatusLabel(r), "http_failure (retries exhausted)");
+  }
+  for (const status of [408, 500, 502, 503, 504]) {
+    let calls = 0;
+    const client = proxyClient(
+      async () => {
+        calls += 1;
+        return calls === 1 ? response(status, {}) : response(200, []);
+      },
+      { maxRetries: 1 },
+    );
+    const r = await client.requestRoots("مالك");
+    assert.equal(r.outcome, "ok");
+    assert.equal(r.attempts, 2);
+  }
+});
 
 // ---- credential protection
 test("credentials_DirectAndProxyModesAreMutuallyExclusive", () => {
@@ -455,6 +556,23 @@ test("arabic_PresentationCharactersDoNotAffectRootCoverageOrScores", () => {
   assert.deepEqual(zw, base);
   assert.deepEqual(scoreCandidate("كـتـب", c(plain, "كتب", "L")), base);
   assert.equal(pickTopRoot([c(decorated, "كتب", "L"), c("ك ت م", "كتب", "L")], "كتب"), decorated);
+});
+test("arabic_GeminationUsesFoldedRadicalsAndKeepsHamzaDistinct", () => {
+  const reference = scoreCandidate("يل", c("ي ي ل", "يل", "L"));
+  for (const root of ["ي ي ل", "ي ى ل", "ى ي ل"]) {
+    assert.equal(rootCoverage("يل", root), 1);
+    const scored = scoreCandidate("يل", c(root, "يل", "L"));
+    assert.equal(scored.coverage, 1);
+    assert.equal(scored.score, reference.score);
+  }
+  // Plain alef and hamza are not the same repeated radical.
+  assert.equal(rootCoverage("ا", "ا ا"), 1);
+  for (const root of ["ا ء", "ا أ", "ا إ", "ا آ"]) {
+    assert.equal(rootCoverage("ا", root), 0.5);
+  }
+  // Seated hamza keeps the existing weak-radical folding.
+  assert.equal(rootCoverage("قال", "ق ؤ ل"), rootCoverage("قال", "ق و ل"));
+  assert.equal(rootCoverage("قال", "ق ئ ل"), rootCoverage("قال", "ق ي ل"));
 });
 test("arabic_HamzaVariantsAndAlefMaqsuraHaveEquivalentCoverage", () => {
   for (const q of ["اله", "نعبد", "قل", "كفوا"]) {
@@ -663,9 +781,15 @@ test("metrics_ClassifiesSuccessfulAndFailedOutcomesSeparately", () => {
   assert.equal(classifyRowStatus({ outcome: "ok", empty: false, hitCount: 3, isRooted: true, inAny: true }), "present");
   assert.equal(classifyRowStatus({ outcome: "ok", empty: false, hitCount: 3, isRooted: true, inAny: false }), "missing");
   assert.equal(classifyRowStatus({ outcome: "ok", empty: true, hitCount: 0, isRooted: true }), "empty");
-  assert.equal(classifyRowStatus({ outcome: "api_error", status: 503, error: "server_error" }), "http_failure");
+  for (const status of [401, 403, 404, 408, 429, 500, 502, 503, 504]) {
+    const error = status === 408 ? "request_timeout" : status === 429 ? "rate_limited" : status >= 500 ? "server_error" : "http_error";
+    assert.equal(classifyRowStatus({ outcome: "api_error", status, error }), "http_failure");
+  }
+  assert.equal(classifyRowStatus({ outcome: "api_error", status: 200, error: "network_error" }), "network_failure");
+  assert.equal(classifyRowStatus({ outcome: "api_error", status: 200, error: "timeout" }), "network_failure");
   assert.equal(classifyRowStatus({ outcome: "api_error", status: 0, error: "network_error" }), "network_failure");
-  assert.equal(classifyRowStatus({ outcome: "malformed", error: "invalid_json" }), "malformed");
+  assert.equal(classifyRowStatus({ outcome: "api_error", status: 0, error: "timeout" }), "network_failure");
+  assert.equal(classifyRowStatus({ outcome: "malformed", status: 200, error: "invalid_json" }), "malformed");
   assert.equal(rowStatusLabel({ outcome: "api_error", status: 503, error: "server_error", retriesExhausted: true }), "http_failure (retries exhausted)");
 });
 test("report_TransportLimitationMatchesExecutionMode", () => {
@@ -678,13 +802,21 @@ test("report_TransportLimitationMatchesExecutionMode", () => {
   assert.match(publicProxy, /public project proxy/);
   assert.match(publicProxy, /`x-full: 1`/);
   const keyProxy = transportLimitation({ mode: "proxy", endpoint: "https://proxy.test", fullResponse: true });
-  assert.match(keyProxy, /key-injecting proxy endpoint/);
-  assert.doesNotMatch(keyProxy, /public project proxy/);
+  assert.match(keyProxy, /custom key-injecting proxy endpoint/);
+  assert.doesNotMatch(keyProxy, /public project proxy|live API|official Siwar API|mocked|offline/);
+  for (const endpoint of ["http://localhost:8787", "http://127.0.0.1:8787", "http://[::1]:8787"]) {
+    const localProxy = transportLimitation({ mode: "proxy", endpoint, fullResponse: true });
+    assert.match(localProxy, /local development proxy endpoint/);
+    assert.match(localProxy, /`x-full: 1`/);
+    assert.doesNotMatch(localProxy, /No live API measurements|live API|mocked|offline/);
+  }
   const mocked = transportLimitation({ mode: "mocked", endpoint: "http://127.0.0.1:1234", fullResponse: true });
+  assert.match(mocked, /simulated responses/);
   assert.match(mocked, /No live API measurements/);
   assert.doesNotMatch(mocked, /x-full: 1/);
   const offline = transportLimitation({ mode: "offline" });
-  assert.match(offline, /offline fixtures or mocked responses/);
+  assert.match(offline, /offline fixtures/);
+  assert.match(offline, /No live API measurements/);
 });
 test("transport_DirectModeDoesNotSendXFullHeader", async () => {
   let seen;
@@ -765,7 +897,7 @@ test("report_PredictionsDoNotDependOnGoldReference", async () => {
       };
       await promisify(execFile)(
         process.execPath,
-        [fileURLToPath(new URL("../benchmark/run.mjs", import.meta.url))],
+        [fileURLToPath(new URL("../benchmark/run.mjs", import.meta.url)), "--simulated"],
         { env, timeout: 60_000 },
       );
       return readFile(reportPath, "utf8");
@@ -776,6 +908,50 @@ test("report_PredictionsDoNotDependOnGoldReference", async () => {
     const topB = ["نعبد", "قل"].map((w) => rerankedTopFor(reportB, w));
     assert.deepEqual(topA, ["ع ب د", "ق و ل"]);
     assert.deepEqual(topB, topA);
+  } finally {
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+test("report_LocalProxyWithoutSimulatedFlagIsDescribedAsLocalProxy", async () => {
+  let seenXFull = null;
+  const server = createServer((req, res) => {
+    seenXFull = req.headers["x-full"];
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify([{ root: "ر ب ب", lemma: "رب", lexiconName: "TEST" }]));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const dir = await mkdtemp(join(tmpdir(), "siwar-local-proxy-"));
+  const reportPath = join(dir, "REPORT.md");
+  const goldPath = join(dir, "gold.json");
+  try {
+    const { port } = server.address();
+    await writeFile(goldPath, JSON.stringify({ source: "test", verses: ["test"], words: [{ ayah: "test", text: "رب", root: "ربب" }] }));
+    const env = {
+      ...process.env,
+      SIWAR_KEY: "",
+      SIWAR_BASE_URL: `http://127.0.0.1:${port}`,
+      SIWAR_PACING_MS: "0",
+      GOLD_ROOTS_PATH: goldPath,
+      ROOT_REPORT_PATH: reportPath,
+    };
+    await promisify(execFile)(
+      process.execPath,
+      [fileURLToPath(new URL("../benchmark/run.mjs", import.meta.url))],
+      { env, timeout: 60_000 },
+    );
+    const text = await readFile(reportPath, "utf8");
+    assert.equal(seenXFull, "1");
+    assert.ok(text.includes("proxy run through a local development proxy endpoint"));
+    assert.ok(text.includes("local development proxy endpoint with pacing and `x-full: 1`"));
+    assert.ok(text.includes("Upstream provenance is not verified."));
+    assert.ok(!text.includes("No live API measurements"));
+    assert.ok(!text.includes("simulated-data run"));
+    assert.ok(!text.includes("live API run"));
+    assert.ok(text.includes(`http://127.0.0.1:${port}`));
+    assert.ok(!text.includes("?query="));
+    const files = await readdir(dir);
+    assert.deepEqual(files.sort(), ["REPORT.md", "gold.json"]);
   } finally {
     server.close();
     await rm(dir, { recursive: true, force: true });
@@ -795,11 +971,13 @@ test("report_ContainsNoReturnedLemmasOrResponseData", async () => {
     const env = { ...process.env, SIWAR_KEY: "", SIWAR_BASE_URL: `http://127.0.0.1:${port}`, SIWAR_PACING_MS: "0", ROOT_REPORT_PATH: reportPath };
     await promisify(execFile)(
       process.execPath,
-      [fileURLToPath(new URL("../benchmark/run.mjs", import.meta.url))],
+      [fileURLToPath(new URL("../benchmark/run.mjs", import.meta.url)), "--simulated"],
       { env, timeout: 60_000 },
     );
     const text = await readFile(reportPath, "utf8");
-    assert.ok(text.includes("live API run through a key-injecting proxy endpoint"));
+    assert.ok(text.includes("simulated-data run"));
+    assert.ok(text.includes("simulated responses returned by an explicit mock data source"));
+    assert.ok(!text.includes("live API run"));
     assert.ok(text.includes("Run date (UTC):"));
     assert.ok(text.includes(`Node.js:** ${process.version}`));
     assert.ok(!text.includes(sentinel));
