@@ -132,6 +132,18 @@ function wordCard(root, initial) {
 }
 
 // ---- 2. Quran verse coverage
+function downloadCsv(table, filename) {
+  const cols = table.rows[0].cells.length;
+  const csv = [...table.rows].map((tr) => {
+    const cells = [...tr.cells].map((c) => c.textContent);
+    while (cells.length < cols) cells.push("");
+    return cells.map((v) => `"${v.replace(/"/g, '""')}"`).join(",");
+  }).join("\r\n");
+  const url = URL.createObjectURL(new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8" }));
+  el("a", { href: url, download: filename }).click();
+  URL.revokeObjectURL(url);
+}
+
 function verseCoverage(root, initial) {
   const MAX = 20;
   const ta = el("textarea", { className: "ar", dir: "rtl", placeholder: "Paste an ayah (or any Arabic text)", value: initial });
@@ -146,10 +158,11 @@ function verseCoverage(root, initial) {
     const shown = words.slice(0, MAX);
     go.disabled = true;
     const tbody = el("tbody"); const bar = el("i"); const sum = el("div", { className: "muted" });
+    const table = el("table", {}, el("thead", {}, el("tr", {}, ...["Word", "Root hits", "Sense entries", "Top root", "Covered"].map((h) => el("th", {}, h)))), tbody);
     out.replaceChildren(
       words.length > MAX ? el("div", { className: "banner" }, `${words.length} distinct words; checking the first ${MAX} (shared-key rate limit).`) : "",
       el("div", { className: "bar" }, bar), sum,
-      el("table", {}, el("thead", {}, el("tr", {}, ...["Word", "Root hits", "Sense entries", "Top root", "Covered"].map((h) => el("th", {}, h)))), tbody));
+      table);
     let covered = 0, done = 0;
     for (const w of shown) {
       try {
@@ -162,6 +175,9 @@ function verseCoverage(root, initial) {
       sum.textContent = `${covered} of ${done} words have data in Siwar (${Math.round((100 * covered) / done)}%)`;
       await sleep(250);
     }
+    const dl = el("button", { className: "sm" }, "Download CSV");
+    dl.onclick = () => downloadCsv(table, "verse-coverage.csv");
+    out.insertBefore(dl, table);
     go.disabled = false;
   };
   root.append(el("p", { className: "intro" }, "Which words of a verse does Siwar actually know? Words are stripped of diacritics, de-duplicated, then looked up for roots and senses. Matching is fuzzy, so \"covered\" means Siwar returned something."),
