@@ -126,9 +126,9 @@ function lcsLength(a, b) {
 // Ordered root-letter coverage of query by root. Strong radicals must appear
 // in order. Weak radicals (ا و ي, including final ى after folding to ي) that
 // are absent get half credit. Adjacent repeated radicals compare by radical
-// key: folded non-hamza spelling, but raw hamza so ء is not a repeated ا.
-// All hamza variants (ء أ إ آ) stay strong before folding so they are not
-// treated as droppable weak alef forms.
+// key: folded non-hamza spelling, or one canonical hamza key for all hamza
+// seats (ء أ إ آ) so they match each other but not plain ا. All hamza variants
+// stay strong before folding so they are not droppable weak alef forms.
 export function rootCoverage(query, root) {
   const rootRaw = stripPresentation(root).replace(DIACRITICS, "").replace(/\s+/g, "");
   if (!rootRaw) return 0;
@@ -153,7 +153,7 @@ function coverageAgainst(query, rootRaw) {
     const isHamza = HAMZA_STRONG.has(raw);
     const ch = foldArabic(raw);
     const folded = foldRootArabic(ch);
-    const key = isHamza ? raw : folded;
+    const key = isHamza ? "\u0621" : folded;
     const weak = !isHamza && (folded === "\u0627" || folded === "\u0648" || folded === "\u064A");
     // Find the next matching query letter.
     let found = -1;

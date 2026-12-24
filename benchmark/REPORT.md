@@ -4,7 +4,7 @@ Gold roots: quran.ai fetch_word_morphology (word-level root; null = no root, e.g
 
 **Run type:** live API run through the public project proxy, processed in memory.
 
-- **Run date (UTC):** 2026-12-23T17:44:41.995Z
+- **Run date (UTC):** 2026-12-24T10:49:31.586Z
 - **Node.js:** v24.22.2
 - **Endpoint:** `https://siwar-explorer.itqan.dev`
 

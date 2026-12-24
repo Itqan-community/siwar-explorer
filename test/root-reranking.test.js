@@ -574,6 +574,31 @@ test("arabic_GeminationUsesFoldedRadicalsAndKeepsHamzaDistinct", () => {
   assert.equal(rootCoverage("قال", "ق ؤ ل"), rootCoverage("قال", "ق و ل"));
   assert.equal(rootCoverage("قال", "ق ئ ل"), rootCoverage("قال", "ق ي ل"));
 });
+test("arabic_AllHamzaSeatsShareGeminationKeyAndStayDistinctFromAlef", () => {
+  const hamzaSeats = ["ء", "أ", "إ", "آ"];
+  const reference = scoreCandidate("ا", c("ء ء", "ا", "L"));
+  assert.equal(reference.coverage, 1);
+  for (const first of hamzaSeats) {
+    for (const second of hamzaSeats) {
+      const root = `${first} ${second}`;
+      assert.equal(rootCoverage("ا", root), 1, root);
+      const scored = scoreCandidate("ا", c(root, "ا", "L"));
+      assert.equal(scored.coverage, reference.coverage, root);
+      assert.equal(scored.score, reference.score, root);
+    }
+  }
+  // Plain alef and hamza are not the same repeated radical.
+  for (const hamza of hamzaSeats) {
+    assert.equal(rootCoverage("ا", `ا ${hamza}`), 0.5);
+    assert.equal(rootCoverage("ا", `${hamza} ا`), 0.75);
+  }
+  assert.equal(rootCoverage("ا", "ا ا"), 1);
+  // Mixed hamza seats no longer lose the 60 * coverage term to a uniform seat.
+  const mixed = rankRoots([c("ء أ", "ا", "L"), c("ا و ي", "ا", "L")], "ا");
+  const uniform = rankRoots([c("ء ء", "ا", "L"), c("ا و ي", "ا", "L")], "ا");
+  assert.equal(mixed[0].root, "ء أ");
+  assert.equal(mixed[0].score, uniform[0].score);
+});
 test("arabic_HamzaVariantsAndAlefMaqsuraHaveEquivalentCoverage", () => {
   for (const q of ["اله", "نعبد", "قل", "كفوا"]) {
     assert.equal(rootCoverage(q, "ء ل ه"), rootCoverage(q, "أ ل ه"));
