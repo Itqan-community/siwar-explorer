@@ -50,7 +50,7 @@
 <header><b>Siwar API Explorer</b><span>community demo, nothing is stored</span><a href="/demo.html">Demo</a></header>
 <div class="app">
   <aside id="side"><div id="specErr"></div><div id="eps">Loading endpoints...</div>
-    <h3>History</h3><div class="hist" id="hist"></div></aside>
+    <div style="display:flex; gap: 3px;"><h3>History</h3><button id="clear-history">Clear</button></div><div class="hist" id="hist"></div></aside>
   <main>
     <div class="bar"><span class="m">GET</span><code id="url" dir="ltr">Select an endpoint</code>
       <button class="pri" id="send" disabled>Send</button><button id="curl" disabled>Copy as cURL</button>
@@ -288,6 +288,11 @@ async function runAll() {
   $("runall").disabled = false;
 }
 
+function clearHistory(){
+  store.del("hist");
+  renderHistory(); // refresh after clear
+}
+
 // ---------- wiring
 $("send").onclick = send;
 $("curl").onclick = copyCurl;
@@ -295,6 +300,7 @@ $("runall").onclick = runAll;
 $("reveal").onchange = (e) => { $("key").type = e.target.checked ? "text" : "password"; };
 $("remember").onchange = (e) => (e.target.checked ? store.set("key", userKey()) : store.del("key"));
 $("key").oninput = () => { if ($("remember").checked) store.set("key", userKey()); };
+$("clear-history").onclick = clearHistory;
 const saved = store.get("key");
 if (saved) { $("key").value = saved; $("remember").checked = true; }
 renderHistory();
