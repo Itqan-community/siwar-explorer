@@ -231,6 +231,19 @@ function lexCompare(root, initial) {
 const LETTERS = /[^ء-يٱ-ۓ]+/g;
 const bare = (s) => strip(s).replace(LETTERS, "");
 
+// ---- CSV export (the BOM makes Excel read the file as UTF-8, so Arabic shows correctly)
+function downloadCsv(name, rows) {
+  const cell = (v) => {
+    let t = String(v);
+    if (typeof v === "string" && /^[=+\-@\t\r]/.test(t)) t = "'" + t; // text from the API must not run as a formula
+    return /[",\r\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+  };
+  const csv = "\uFEFF" + rows.map((r) => r.map(cell).join(",")).join("\r\n") + "\r\n";
+  const a = el("a", { href: URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" })), download: name });
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
 // ---- 5. Lexicon scorecard
 function scorecard(root, initial) {
   const MAX = 12;
@@ -246,10 +259,15 @@ function scorecard(root, initial) {
     const stats = new Map(); // lexicon name -> {sen:Set, nsen:n, syn:Set, pos:Set}
     const row = (n) => stats.get(n) || stats.set(n, { sen: new Set(), nsen: 0, syn: new Set(), pos: new Set() }).get(n);
     const bar = el("i"), table = el("div"), note = el("div", { className: "muted" });
-    out.replaceChildren(el("div", { className: "bar" }, bar), note, table);
+    let csvRows = []; // what the table currently shows
+    const save = el("button", { className: "sm", hidden: true, onclick: () => downloadCsv("siwar-scorecard.csv", csvRows) }, "Download CSV");
+    out.replaceChildren(el("div", { className: "bar" }, bar), note, el("div", { className: "row", style: "margin-top:8px" }, save), table);
     const render = (n) => {
       const heat = (v) => el("td", { className: "heat", style: `background:rgba(35,110,91,${(0.05 + 0.6 * v / n).toFixed(2)})` }, `${v}/${n}`);
       const rows = [...stats].sort((a, b) => b[1].sen.size - a[1].sen.size || b[1].nsen - a[1].nsen);
+      // plain counts with the total in the header: Excel would turn a "3/8" cell into a date
+      csvRows = [["Lexicon", `Words with senses (of ${n})`, "Sense entries", `Synonyms (of ${n})`, `Parts of speech (of ${n})`],
+        ...rows.map(([name, s]) => [name, s.sen.size, s.nsen, s.syn.size, s.pos.size])];
       table.replaceChildren(el("table", {}, el("thead", {}, el("tr", {}, ...["Lexicon", "Words with senses", "Sense entries", "Synonyms", "Parts of speech"].map((h) => el("th", {}, h)))),
         el("tbody", {}, ...rows.map(([name, s]) => el("tr", {}, el("td", { className: "ar" }, name), heat(s.sen.size), el("td", { className: "heat" }, String(s.nsen)), heat(s.syn.size), heat(s.pos.size))))));
       note.textContent = `${n} of ${words.length} words done. ${stats.size} of ${total} lexicons had any hit; ${total - stats.size} had none for this list. Matching is fuzzy, so counts are entries Siwar matched.`;
@@ -269,6 +287,7 @@ function scorecard(root, initial) {
         render(i + 1);
       }
     } catch (e) { out.prepend(el("div", { className: "banner err" }, e.message)); }
+    save.hidden = csvRows.length < 2;
     go.disabled = false;
   };
   root.append(el("p", { className: "intro" }, `Which of Siwar's 46 lexicons are actually useful? Give it up to ${MAX} words (it uses 3 requests per word) and it counts, per lexicon, how many of them it covers and how rich the entries are.`),
