@@ -38,11 +38,15 @@
   .lexpick label{display:block}
   .muted{color:var(--mut)}
   .w{cursor:pointer;border-radius:4px;padding:0 2px}.w:hover,.w.on{background:#dbe7ff}
+  .verse{unicode-bidi:normal} /* .ar's plaintext ignores text inside buttons and would lay the words out left to right */
+  .verse button.w{font:inherit;line-height:normal;color:inherit;background:none;border:0;border-radius:4px;user-select:text}
+  .verse button.w:focus-visible{outline:3px solid currentColor;outline-offset:1px}
   .verse{background:#fff;border:1px solid var(--bd);border-radius:8px;padding:12px 16px;margin-bottom:12px;font-size:26px;line-height:2.2}
   td.heat{text-align:center}
   svg.graph{width:100%;height:auto;background:#fff;border:1px solid var(--bd);border-radius:8px}
   svg.graph text{font-size:16px;text-anchor:middle;dominant-baseline:central;pointer-events:none}
   svg.graph g.node{cursor:pointer} svg.graph line{stroke:#c3cad6}
+  svg.graph g.node:focus-visible{outline:none} svg.graph g.node:focus-visible rect{stroke:currentColor;stroke-width:4}
 </style>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Readex+Pro:wght@300;400;500;600&family=JetBrains+Mono&display=swap"><link rel="stylesheet" href="/theme.css">
 </head>
@@ -342,7 +346,7 @@ function verseReader(root, initial) {
     if (!ta.value.trim()) { verse.replaceChildren(); hint(panel, "Paste an ayah first, then tap a word."); ta.focus(); return; }
     verse.replaceChildren(...ta.value.split(/\s+/).filter(Boolean).map((tok) => {
       if (!bare(tok)) return el("span", {}, tok + " ");
-      const s = el("span", { className: "w", title: "Tap for root, senses, synonyms" }, tok);
+      const s = el("button", { className: "w", title: "Tap for root, senses, synonyms" }, tok);
       s.onclick = () => lookup(tok, s);
       return el("span", {}, s, " ");
     }));
@@ -364,7 +368,16 @@ function constellation(root, initial) {
     const r = s("rect", { fill, stroke: "#9aa5b8", rx: 14 }); const t = s("text", {}, label);
     g.append(r, t, s("title", {}, title || "")); layer.append(g);
     const b = t.getBBox(); r.setAttribute("x", b.x - 10); r.setAttribute("y", b.y - 5); r.setAttribute("width", b.width + 20); r.setAttribute("height", b.height + 10);
-    if (onclick) g.onclick = onclick;
+    if (onclick) {
+      g.onclick = onclick;
+      // aria-label: without it the <title> (the lexicon list) would become the name instead of the word
+      for (const [k, v] of [["role", "button"], ["tabindex", "0"], ["aria-label", label]]) g.setAttribute(k, v);
+      g.onkeydown = (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault(); // Space must not scroll the page
+        if (!e.repeat) onclick();
+      };
+    }
     return g;
   }
   go.onclick = async () => {
@@ -378,7 +391,7 @@ function constellation(root, initial) {
       const fam = hits.filter((h) => h.root === top);
       const byLemma = new Map(); for (const h of fam) { const k = bare(h.lemma); (byLemma.get(k) || byLemma.set(k, []).get(k)).push(h); }
       const lemmas = [...byLemma].slice(0, 14);
-      const svg = s("svg", { class: "graph", viewBox: `0 0 ${W} ${H}` }), lines = s("g"), nodes = s("g");
+      const svg = s("svg", { class: "graph", role: "group", viewBox: `0 0 ${W} ${H}` }), lines = s("g"), nodes = s("g");
       svg.append(lines, nodes);
       out.replaceChildren(el("div", { className: "banner" }, `Top root: ${top} (${hits.length} fuzzy hits, ${fam.length} on this root, ${byLemma.size} lemmas${byLemma.size > 14 ? "; showing 14" : ""}). Click a word to expand its synonyms.`), svg);
       node(nodes, CX, CY, top, "#cfe5dc", "root");
