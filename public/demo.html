@@ -156,18 +156,6 @@ function wordCard(root, initial) {
 }
 
 // ---- 2. Quran verse coverage
-function downloadCsv(table, filename) {
-  const cols = table.rows[0].cells.length;
-  const csv = [...table.rows].map((tr) => {
-    const cells = [...tr.cells].map((c) => c.textContent);
-    while (cells.length < cols) cells.push("");
-    return cells.map((v) => `"${v.replace(/"/g, '""')}"`).join(",");
-  }).join("\r\n");
-  const url = URL.createObjectURL(new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8" }));
-  el("a", { href: url, download: filename }).click();
-  URL.revokeObjectURL(url);
-}
-
 function verseCoverage(root, initial) {
   const MAX = 20;
   const ta = el("textarea", { className: "ar", dir: "rtl", placeholder: "Paste an ayah (or any Arabic text)", value: initial });
@@ -200,7 +188,16 @@ function verseCoverage(root, initial) {
       await sleep(250);
     }
     const dl = el("button", { className: "sm" }, "Download CSV");
-    dl.onclick = () => downloadCsv(table, "verse-coverage.csv");
+    dl.onclick = () => {
+      const cols = table.rows[0].cells.length;
+      const rows = [...table.rows].map((tr) => {
+        const cells = [...tr.cells].map((c) => c.textContent);
+        if (cells[3] === "-") cells[3] = "";
+        while (cells.length < cols) cells.push("");
+        return cells;
+      });
+      downloadCsv("verse-coverage.csv", rows);
+    };
     out.insertBefore(dl, table);
     go.disabled = false;
   };
