@@ -47,10 +47,10 @@ browser --> Worker --apikey header--> siwar.ksaa.gov.sa
 ```
 
 - Pages and `/api/*` are public: no login.
-- The shared Siwar keys live only in the Worker secrets `SIWAR_KEY`, `SIWAR_KEY_2` and `SIWAR_KEY_3` (the last two optional) and are added server-side. If Siwar answers 401 or 429 to one, the request is retried with the next and the refused key rests for 10 minutes. A user can type their own key in the page, which overrides it.
+- There is no shared key: each user brings their own Siwar API key ([get one](https://siwar.ksaa.gov.sa/developers)). The pages keep it in the browser (if you tick "Remember") and send it with each request; the Worker forwards it to Siwar and does not store it.
 - The proxy is not an open relay: GET only, fixed upstream host, path allowlist `/api/v1/external/{public,private}/...` plus `/api/spec`, no redirects followed, `Authorization` headers and cookies are never forwarded.
 - Responses are capped at 1 MB (`x-truncated: 1`); send header `x-full: 1` to lift the cap. Upstream calls time out after 30 s.
-- Rate limits (Workers rate-limiting bindings): 30 requests/min per IP on the shared key, 300/min per IP on your own key and `/api/spec`.
+- Rate limit (Workers rate-limiting binding): 300 requests/min per IP.
 
 ## Develop
 
@@ -59,15 +59,14 @@ Needs Node 20+.
 ```bash
 npm install
 npm test                      # node --test, mocks fetch, no network
-printf 'SIWAR_KEY=<your key>\n' > .dev.vars      # gitignored
 npx wrangler dev
 ```
 
-Open the printed URL. With a dummy `SIWAR_KEY`, Siwar answers 401, which is expected.
+Open the printed URL and paste your key in the explorer. With a dummy key, Siwar answers 401, which is expected.
 
 ## Deploy
 
-Nothing account-specific is committed. You do not need to deploy to contribute: `npm test` and `npx wrangler dev` run locally. To deploy your own copy, point wrangler at your Cloudflare account and set your own secrets:
+Nothing account-specific is committed. You do not need to deploy to contribute: `npm test` and `npx wrangler dev` run locally. To deploy your own copy, point wrangler at your Cloudflare account and deploy:
 
 ```bash
 export CLOUDFLARE_ACCOUNT_ID=<your account id>   # in your shell only; never commit it
@@ -76,20 +75,18 @@ export CLOUDFLARE_ACCOUNT_ID=<your account id>   # in your shell only; never com
 If your login has more than one account, this variable is what stops wrangler picking the wrong one. Change the `name` in `wrangler.jsonc` and the `namespace_id` values under `ratelimits` if they clash with something of yours, and delete the `routes` and `vars` entries: they claim `siwar-explorer.itqan.dev` and redirect `*.workers.dev` visitors there, which only works on the Itqan account. The Itqan team deploys the official copy with its own account id; the old `siwar-explorer.an-alshayea.workers.dev` address redirects to the custom domain.
 
 ```bash
-npx wrangler secret put SIWAR_KEY
-npx wrangler secret put SIWAR_KEY_2   # optional; SIWAR_KEY_3 likewise
 npx wrangler deploy
 ```
 
-Never commit a key or password. If the shell expands `$`, single-quote the value.
+Never commit a key or password.
 
 ## Things to know
 
-- **The demo is public.** Anyone can spend the shared key, within the per-IP limits.
+- **No key, no data.** Without a key the API answers 401 and the demo page shows how to get one.
 - `run_worker_first: true` in `wrangler.jsonc` is what lets static pages get the `*.workers.dev` redirect. Do not remove it.
 - Siwar lexicon ids are `_id`, not `id`. Check field names in real responses before relying on them.
 - `root` is a fuzzy search, not a lemmatizer, so "found" does not mean "correct root". On 53 Quranic words Siwar's most frequent root was right 66% of the time (89% had the right root somewhere in the hits), and the bogus root `ء ب ء` won for 18 unrelated words; see `benchmark/REPORT.md`.
-- The shared key is a public-tier key: all `private/*` endpoints return 400/403 with it. Paste a private-tier key into the page to test them.
+- With a public-tier key all `private/*` endpoints return 400/403. Use a private-tier key to test them.
 - Public `examples` returns 500 on Siwar's side (`Cannot read properties of undefined`), and public `conjugations` returned `[]` for every word we tried.
 - Siwar's terms and rate limits have not been reviewed: no caching or redistribution of responses.
 

@@ -13,13 +13,16 @@ function env(over = {}) {
   return {
     SIWAR_KEY: SHARED,
     ASSETS: { fetch: async () => new Response("<html>page</html>", { headers: { "content-type": "text/html" } }) },
-    SHARED_LIMITER: limiter(),
+    SIWAR_KEY_2: SHARED + "-2",
+    SIWAR_KEY_3: SHARED + "-3",
     OPEN_LIMITER: limiter(),
     ...over,
   };
 }
+// Carries the caller's own key; anonymous() is the same request without one.
 const req = (path, init = {}) =>
-  new Request("https://x.workers.dev" + path, { ...init, headers: { "cf-connecting-ip": "1.2.3.4", ...(init.headers || {}) } });
+  new Request("https://x.workers.dev" + path, { ...init, headers: { "cf-connecting-ip": "1.2.3.4", apikey: "MINE", ...(init.headers || {}) } });
+const anonymous = (path) => new Request("https://x.workers.dev" + path, { headers: { "cf-connecting-ip": "1.2.3.4" } });
 
 beforeEach(() => {
   upstream = [];
@@ -34,12 +37,11 @@ test.after(() => { globalThis.fetch = realFetch; });
 const PUB = "/api/v1/external/public/lexicons";
 
 // ---- open access
-test("fetch_AnonymousPageAndApi_Returns200", async () => {
-  for (const p of ["/", "/demo", PUB]) {
-    const r = await worker.fetch(new Request("https://x" + p), env());
+test("fetch_AnonymousPagesAndSpec_Returns200", async () => {
+  for (const p of ["/", "/demo", "/api/spec"]) {
+    const r = await worker.fetch(anonymous(p), env());
     assert.equal(r.status, 200, p);
   }
-  assert.equal(upstream.length, 1);
 });
 
 // ---- method + allowlist
@@ -96,55 +98,39 @@ test("proxy_Spec_FetchesFixedUpstreamWithoutKeyOrLimit", async () => {
   assert.equal(r.status, 200);
   assert.equal(upstream[0].url, "https://siwar.ksaa.gov.sa/api-external-json");
   assert.equal(upstream[0].init.headers.apikey, undefined);
-  assert.equal(e.SHARED_LIMITER.calls.length, 0);
   assert.equal(e.OPEN_LIMITER.calls[0].key, "1.2.3.4");
 });
 
-// ---- key handling
-test("proxy_NoUserKey_InjectsSharedKeyAndChargesLimiter", async () => {
+// ---- key handling: callers bring their own, the Worker adds none even if secrets are still set
+test("proxy_NoUserKey_Returns401AndNeverCallsSiwar", async () => {
+  for (const p of [PUB, "/api/v1/external/private/search?query=a"]) {
+    const r = await worker.fetch(anonymous(p), env());
+    assert.equal(r.status, 401, p);
+    assert.match((await r.json()).error, /siwar\.ksaa\.gov\.sa\/developers/);
+  }
+  assert.equal(upstream.length, 0);
+});
+test("proxy_UserKey_ForwardedAndRateLimited", async () => {
   const e = env();
   await worker.fetch(req(PUB), e);
-  assert.equal(upstream[0].init.headers.apikey, SHARED);
-  assert.equal(e.SHARED_LIMITER.calls[0].key, "1.2.3.4");
-});
-test("proxy_UserKey_OverridesSharedAndSkipsLimiter", async () => {
-  const e = env();
-  await worker.fetch(req(PUB, { headers: { apikey: "MINE" } }), e);
   assert.equal(upstream[0].init.headers.apikey, "MINE");
-  assert.equal(e.SHARED_LIMITER.calls.length, 0);
   assert.equal(e.OPEN_LIMITER.calls[0].key, "1.2.3.4");
 });
-for (const [name, path, headers] of [["OwnKey", PUB, { apikey: "MINE" }], ["Spec", "/api/spec", {}]]) {
+test("proxy_UserKeyRefused_PassedThroughWithoutRetry", async () => {
+  upstreamReply = () => new Response("limit", { status: 401 });
+  const r = await worker.fetch(req(PUB), env());
+  assert.equal(r.status, 401);
+  assert.equal(await r.text(), "limit");
+  assert.equal(upstream.length, 1);
+});
+for (const [name, request] of [["OwnKey", () => req(PUB)], ["Spec", () => anonymous("/api/spec")]]) {
   test(`proxy_${name}OverOpenLimit_Returns429`, async () => {
-    const r = await worker.fetch(req(path, { headers }), env({ OPEN_LIMITER: limiter(false) }));
+    const r = await worker.fetch(request(), env({ OPEN_LIMITER: limiter(false) }));
     assert.equal(r.status, 429);
     assert.ok(r.headers.get("retry-after"));
     assert.equal(upstream.length, 0);
   });
 }
-test("proxy_NoSharedKeyConfiguredAndNoUserKey_Returns500", async () => {
-  const r = await worker.fetch(req(PUB), env({ SIWAR_KEY: undefined }));
-  assert.equal(r.status, 500);
-  assert.match(await r.text(), /Shared key not configured/);
-  assert.equal(upstream.length, 0);
-});
-test("proxy_UserKeyWorksWhenSharedNotConfigured", async () => {
-  const r = await worker.fetch(req(PUB, { headers: { apikey: "MINE" } }), env({ SIWAR_KEY: undefined }));
-  assert.equal(r.status, 200);
-});
-test("proxy_SharedLimitExceeded_Returns429WithRetryAfter", async () => {
-  const r = await worker.fetch(req(PUB), env({ SHARED_LIMITER: limiter(false) }));
-  assert.equal(r.status, 429);
-  assert.ok(r.headers.get("retry-after"));
-  assert.match(await r.text(), /Rate limited/);
-  assert.equal(upstream.length, 0);
-});
-test("proxy_SharedKeyNeverInResponse", async () => {
-  upstreamReply = () => new Response("{}", { headers: { "x-echo": "n/a" } });
-  const r = await worker.fetch(req(PUB), env());
-  const dump = JSON.stringify([...r.headers]) + (await r.text());
-  assert.ok(!dump.includes(SHARED));
-});
 
 // ---- header stripping
 test("proxy_AuthAndCookiesNotForwarded", async () => {
@@ -257,82 +243,4 @@ test("redirect_NonWorkersDevHosts_NoRedirect", async () => {
 test("redirect_DoubleSlashPath_StaysOnCanonicalHost", async () => {
   const r = await worker.fetch(at("a.b.workers.dev", "//evil.com/x"), env({ CANONICAL_HOST: CANON }));
   assert.equal(new URL(r.headers.get("location")).host, CANON);
-});
-
-// ---- shared key failover (cooldowns live in the isolate, so each test gets a fresh module)
-let fresh = 0;
-const freshWorker = async () => (await import("../worker/index.js?f=" + ++fresh)).default;
-const two = () => env({ SIWAR_KEY_2: "SECOND-KEY" });
-const used = () => upstream.map((u) => u.init.headers.apikey);
-const exhaust = (...keys) => {
-  globalThis.fetch = async (url, init) => {
-    upstream.push({ url: String(url), init });
-    return keys.includes(init.headers.apikey) ? new Response("limit", { status: 401 }) : new Response("ok");
-  };
-};
-
-test("failover_FirstKeyLimited_RetriesWithSecondAndThenSkipsFirst", async () => {
-  const w = await freshWorker();
-  exhaust(SHARED);
-  const r = await w.fetch(req(PUB), two());
-  assert.equal(r.status, 200);
-  assert.equal(await r.text(), "ok");
-  await w.fetch(req(PUB), two());
-  assert.deepEqual(used(), [SHARED, "SECOND-KEY", "SECOND-KEY"]);
-});
-for (const status of [401, 429]) {
-  test(`failover_FirstKey${status}_UsesSecond`, async () => {
-    const w = await freshWorker();
-    upstreamReply = () => new Response("x", { status: upstream.length === 1 ? status : 200 });
-    assert.equal((await w.fetch(req(PUB), two())).status, 200);
-    assert.deepEqual(used(), [SHARED, "SECOND-KEY"]);
-  });
-}
-test("failover_AfterCooldown_ReturnsToFirstKey", async (t) => {
-  const w = await freshWorker();
-  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
-  exhaust(SHARED);
-  await w.fetch(req(PUB), two());
-  t.mock.timers.tick(10 * 60_000);
-  exhaust();
-  upstream = [];
-  await w.fetch(req(PUB), two());
-  assert.deepEqual(used(), [SHARED]);
-});
-test("failover_BothLimited_PassesUpstreamErrorAndRecoversWhenEitherDoes", async () => {
-  const w = await freshWorker();
-  exhaust(SHARED, "SECOND-KEY");
-  const r = await w.fetch(req(PUB), two());
-  assert.equal(r.status, 401);
-  assert.equal(await r.text(), "limit");
-  assert.equal(upstream.length, 2);
-  exhaust(SHARED);
-  assert.equal((await w.fetch(req(PUB), two())).status, 200);
-});
-for (const status of [403, 500]) {
-  test(`failover_${status}_NoRetry`, async () => {
-    const w = await freshWorker();
-    upstreamReply = () => new Response("no", { status });
-    assert.equal((await w.fetch(req(PUB), two())).status, status);
-    assert.equal(upstream.length, 1);
-  });
-}
-test("failover_UserKeyLimited_NeverRetriesWithSharedKeys", async () => {
-  const w = await freshWorker();
-  exhaust("MINE");
-  assert.equal((await w.fetch(req(PUB, { headers: { apikey: "MINE" } }), two())).status, 401);
-  assert.deepEqual(used(), ["MINE"]);
-});
-test("failover_OnlySecondKeyConfigured_Works", async () => {
-  const w = await freshWorker();
-  const r = await w.fetch(req(PUB), env({ SIWAR_KEY: undefined, SIWAR_KEY_2: "SECOND-KEY" }));
-  assert.equal(r.status, 200);
-  assert.deepEqual(used(), ["SECOND-KEY"]);
-});
-test("failover_FirstTwoKeysLimited_UsesThird", async () => {
-  const w = await freshWorker();
-  exhaust(SHARED, "SECOND-KEY");
-  const r = await w.fetch(req(PUB), env({ SIWAR_KEY_2: "SECOND-KEY", SIWAR_KEY_3: "THIRD-KEY" }));
-  assert.equal(r.status, 200);
-  assert.deepEqual(used(), [SHARED, "SECOND-KEY", "THIRD-KEY"]);
 });

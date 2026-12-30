@@ -14,7 +14,6 @@
     "run_worker_first": true
   },
   "ratelimits": [
-    { "name": "SHARED_LIMITER", "namespace_id": "7002", "simple": { "limit": 30, "period": 60 } },
     { "name": "OPEN_LIMITER", "namespace_id": "7003", "simple": { "limit": 300, "period": 60 } }
   ]
 }

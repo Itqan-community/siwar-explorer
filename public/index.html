@@ -57,9 +57,10 @@
       <button id="runall">Run all public</button></div>
     <div class="keyrow">
       <span style="color:var(--mut)">API key</span>
-      <input type="password" id="key" placeholder="Shared key (default)" autocomplete="off" spellcheck="false">
+      <input type="password" id="key" placeholder="Your Siwar API key" autocomplete="off" spellcheck="false">
       <label><input type="checkbox" id="reveal"> reveal</label>
       <label><input type="checkbox" id="remember"> Remember in this browser</label>
+      <a href="https://siwar.ksaa.gov.sa/developers" target="_blank" rel="noopener">Get your key from Siwar</a>
     </div>
     <div class="form" id="form"></div>
     <div class="resp" id="resp"><span style="color:var(--mut)">Response appears here.</span></div>
@@ -145,7 +146,7 @@ function lexiconPicker(input) {
   box.append(list);
   box.addEventListener("toggle", async () => {
     if (!box.open) return;
-    if (!lexicons) {
+    if (!Array.isArray(lexicons) || !lexicons.length) { // never keep a failed answer: the key may have just been added
       const r = await call("/api/v1/external/public/lexicons");
       try { lexicons = JSON.parse(r.text); } catch { lexicons = []; }
     }
@@ -197,8 +198,9 @@ async function call(path, extra = {}) {
 }
 
 function message(status, text = "") {
-  // Worker-originated errors ({"error": "..."}, e.g. 500 "Shared key not configured") say what is wrong; Siwar's own 5xx bodies do not use that shape.
-  try { const e = JSON.parse(text).error; if (typeof e === "string" && status >= 500 && !e.startsWith("Siwar is")) return e; } catch {}
+  // Worker-originated errors ({"error": "..."}, e.g. a missing key) say what is wrong; Siwar's own errors put a class name there instead.
+  try { const e = JSON.parse(text).error; if (typeof e === "string" && e.startsWith("Add your own")) return e; } catch {}
+  if (text.includes("max limit calls")) return "Siwar says this key has reached its call limit";
   if (status === 401 || status === 403) return "Invalid or unapproved API key";
   if (status === 429) return "Rate limited";
   if (status === 504 || status >= 500 || status === 0) return "Siwar is unavailable (timed out after 30s)";

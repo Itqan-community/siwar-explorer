@@ -69,7 +69,7 @@ const DIAC = /[ـً-ٰٟۖ-ۭ]/g;
 const strip = (s) => s.replace(DIAC, "");
 const unique = (a) => [...new Set(a)];
 
-// ---- API (same-origin proxy; uses the explorer's remembered own key if there is one)
+// ---- API (same-origin proxy; uses the key the explorer remembered in this browser)
 let ownKey = ""; try { ownKey = localStorage.getItem("key") || ""; } catch {}
 async function api(ep, query, lexiconIds) {
   const qs = new URLSearchParams({ query });
@@ -77,13 +77,18 @@ async function api(ep, query, lexiconIds) {
   const r = await fetch(`/api/v1/external/public/${ep}?${qs}`, ownKey ? { headers: { apikey: ownKey } } : {});
   if (r.status === 429) throw new Error("Rate limited - wait a minute and retry");
   if (!r.ok) {
-    let m = ""; try { m = JSON.parse(await r.text()).error; } catch {}
+    const text = await r.text();
+    if (text.includes("max limit calls")) throw new Error("Siwar says your API key has reached its call limit");
+    let m = ""; try { m = JSON.parse(text).error; } catch {}
     throw new Error(`${ep}: ${r.status}${typeof m === "string" ? " " + m : ""}`);
   }
   return r.json();
 }
 let lexiconsP;
-const lexicons = () => (lexiconsP ||= fetch("/api/v1/external/public/lexicons", ownKey ? { headers: { apikey: ownKey } } : {}).then((r) => r.json()));
+const lexicons = () => (lexiconsP ||= fetch("/api/v1/external/public/lexicons", ownKey ? { headers: { apikey: ownKey } } : {}).then((r) => {
+  if (!r.ok) throw new Error(`lexicons: ${r.status} - check your Siwar API key and its call limit`);
+  return r.json();
+}));
 const lexName = (l) => l.name ?? l.title ?? l._id;
 
 const err = (box, e) => box.replaceChildren(el("div", { className: "banner err" }, e.message || String(e)));
@@ -176,7 +181,7 @@ function verseCoverage(root, initial) {
     const tbody = el("tbody"); const bar = el("i"); const sum = el("div", { className: "muted" });
     const table = el("table", {}, el("thead", {}, el("tr", {}, ...["Word", "Root hits", "Sense entries", "Top root", "Covered"].map((h) => el("th", {}, h)))), tbody);
     out.replaceChildren(
-      words.length > MAX ? el("div", { className: "banner" }, `${words.length} distinct words; checking the first ${MAX} (shared-key rate limit).`) : "",
+      words.length > MAX ? el("div", { className: "banner" }, `${words.length} distinct words; checking the first ${MAX} (rate limit).`) : "",
       el("div", { className: "bar" }, bar), sum,
       table);
     let covered = 0, done = 0;
@@ -296,7 +301,7 @@ function scorecard(root, initial) {
     if (!words.length) { hint(out, "Type at least one Arabic word first."); ta.focus(); return; }
     remember(ta.value.trim());
     go.disabled = true;
-    const total = (await lexicons()).length;
+    let total = 0;
     const stats = new Map(); // lexicon name -> {sen:Set, nsen:n, syn:Set, pos:Set}
     const row = (n) => stats.get(n) || stats.set(n, { sen: new Set(), nsen: 0, syn: new Set(), pos: new Set() }).get(n);
     const bar = el("i"), table = el("div"), note = el("div", { className: "muted" });
@@ -314,6 +319,7 @@ function scorecard(root, initial) {
       note.textContent = `${n} of ${words.length} words done. ${stats.size} of ${total} lexicons had any hit; ${total - stats.size} had none for this list. Matching is fuzzy, so counts are entries Siwar matched.`;
     };
     try {
+      total = (await lexicons()).length;
       for (let i = 0; i < words.length; i++) {
         for (const ep of ["senses", "synonyms", "pos"]) {
           for (const r of await api(ep, words[i])) {
@@ -446,13 +452,23 @@ function show(i, q = "") {
   main.replaceChildren(); TABS[i][1](main, q);
   remember(q);
 }
-TABS.forEach(([name], i) => $("nav").append(el("button", { onclick: () => show(i) }, name)));
-addEventListener("hashchange", () => {
-  const { tab, q } = parseHash();
-  if (tab !== currentTab || q.trim() !== currentQ) show(tab, q);
-});
-const start = parseHash();
-show(start.tab, start.q);
+// No key, no demos: show how to get one instead.
+function keyStep() {
+  const link = (href, text) => el("a", { href, target: "_blank", rel: "noopener" }, text);
+  main.replaceChildren(el("div", { className: "banner" }, "These demos run on your own Siwar API key. ",
+    link("https://siwar.ksaa.gov.sa/developers", "1. Get your key from Siwar"), ", then ",
+    el("a", { href: "/" }, "2. paste it in the API explorer"), ' and tick "Remember in this browser", then open this page again. The key stays in your browser and is sent with each request; we do not store it.'));
+}
+if (!ownKey) keyStep();
+else {
+  TABS.forEach(([name], i) => $("nav").append(el("button", { onclick: () => show(i) }, name)));
+  addEventListener("hashchange", () => {
+    const { tab, q } = parseHash();
+    if (tab !== currentTab || q.trim() !== currentQ) show(tab, q);
+  });
+  const start = parseHash();
+  show(start.tab, start.q);
+}
 </script>
 </body>
 </html>
