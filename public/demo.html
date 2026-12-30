@@ -159,8 +159,8 @@ function wordCard(root, initial) {
           card(`Parts of speech (${pos.length})`, ...counted(pos.map((p) => p.pos).filter(Boolean)).slice(0, 12).map(([t, n]) => chip(t, n)), pos.length ? "" : el("span", { className: "muted" }, "none"))),
         card(`Synonyms (${syn.length} entries)`, ...syn.flatMap((s) => [el("div", { className: "lexname" }, `${s.lemma} - ${s.lexiconName}`), el("div", {}, ...(s.synonyms || []).map((t) => chip(t)))]), syn.length ? "" : el("span", { className: "muted" }, "none")),
         card(`Opposites (${opp.length} entries)`, ...opp.flatMap((s) => [el("div", { className: "lexname" }, `${s.lemma} - ${s.lexiconName}`), el("div", {}, ...(s.opposites || s.antonyms || []).map((t) => chip(t)))]), opp.length ? "" : el("span", { className: "muted" }, "none")),
-                    sensesCard));
-      } catch (e) { err(out, e); }
+                    sensesCard);
+    } catch (e) { err(out, e); }
     go.disabled = false;
   };
   go.onclick = run; input.onkeydown = (e) => e.key === "Enter" && run();
