@@ -170,10 +170,11 @@ function verseCoverage(root, initial) {
     const shown = words.slice(0, MAX);
     go.disabled = true;
     const tbody = el("tbody"); const bar = el("i"); const sum = el("div", { className: "muted" });
+    const table = el("table", {}, el("thead", {}, el("tr", {}, ...["Word", "Root hits", "Sense entries", "Top root", "Covered"].map((h) => el("th", {}, h)))), tbody);
     out.replaceChildren(
       words.length > MAX ? el("div", { className: "banner" }, `${words.length} distinct words; checking the first ${MAX} (shared-key rate limit).`) : "",
       el("div", { className: "bar" }, bar), sum,
-      el("table", {}, el("thead", {}, el("tr", {}, ...["Word", "Root hits", "Sense entries", "Top root", "Covered"].map((h) => el("th", {}, h)))), tbody));
+      table);
     let covered = 0, done = 0;
     for (const w of shown) {
       try {
@@ -186,6 +187,18 @@ function verseCoverage(root, initial) {
       sum.textContent = `${covered} of ${done} words have data in Siwar (${Math.round((100 * covered) / done)}%)`;
       await sleep(250);
     }
+    const dl = el("button", { className: "sm" }, "Download CSV");
+    dl.onclick = () => {
+      const cols = table.rows[0].cells.length;
+      const rows = [...table.rows].map((tr) => {
+        const cells = [...tr.cells].map((c) => c.textContent);
+        if (cells[3] === "-") cells[3] = "";
+        while (cells.length < cols) cells.push("");
+        return cells;
+      });
+      downloadCsv("verse-coverage.csv", rows);
+    };
+    out.insertBefore(dl, table);
     go.disabled = false;
   };
   root.append(el("p", { className: "intro" }, "Which words of a verse does Siwar actually know? Words are stripped of diacritics, de-duplicated, then looked up for roots and senses. Matching is fuzzy, so \"covered\" means Siwar returned something."),
