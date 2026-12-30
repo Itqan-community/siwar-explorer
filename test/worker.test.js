@@ -258,3 +258,81 @@ test("redirect_DoubleSlashPath_StaysOnCanonicalHost", async () => {
   const r = await worker.fetch(at("a.b.workers.dev", "//evil.com/x"), env({ CANONICAL_HOST: CANON }));
   assert.equal(new URL(r.headers.get("location")).host, CANON);
 });
+
+// ---- shared key failover (cooldowns live in the isolate, so each test gets a fresh module)
+let fresh = 0;
+const freshWorker = async () => (await import("../worker/index.js?f=" + ++fresh)).default;
+const two = () => env({ SIWAR_KEY_2: "SECOND-KEY" });
+const used = () => upstream.map((u) => u.init.headers.apikey);
+const exhaust = (...keys) => {
+  globalThis.fetch = async (url, init) => {
+    upstream.push({ url: String(url), init });
+    return keys.includes(init.headers.apikey) ? new Response("limit", { status: 401 }) : new Response("ok");
+  };
+};
+
+test("failover_FirstKeyLimited_RetriesWithSecondAndThenSkipsFirst", async () => {
+  const w = await freshWorker();
+  exhaust(SHARED);
+  const r = await w.fetch(req(PUB), two());
+  assert.equal(r.status, 200);
+  assert.equal(await r.text(), "ok");
+  await w.fetch(req(PUB), two());
+  assert.deepEqual(used(), [SHARED, "SECOND-KEY", "SECOND-KEY"]);
+});
+for (const status of [401, 429]) {
+  test(`failover_FirstKey${status}_UsesSecond`, async () => {
+    const w = await freshWorker();
+    upstreamReply = () => new Response("x", { status: upstream.length === 1 ? status : 200 });
+    assert.equal((await w.fetch(req(PUB), two())).status, 200);
+    assert.deepEqual(used(), [SHARED, "SECOND-KEY"]);
+  });
+}
+test("failover_AfterCooldown_ReturnsToFirstKey", async (t) => {
+  const w = await freshWorker();
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  exhaust(SHARED);
+  await w.fetch(req(PUB), two());
+  t.mock.timers.tick(10 * 60_000);
+  exhaust();
+  upstream = [];
+  await w.fetch(req(PUB), two());
+  assert.deepEqual(used(), [SHARED]);
+});
+test("failover_BothLimited_PassesUpstreamErrorAndRecoversWhenEitherDoes", async () => {
+  const w = await freshWorker();
+  exhaust(SHARED, "SECOND-KEY");
+  const r = await w.fetch(req(PUB), two());
+  assert.equal(r.status, 401);
+  assert.equal(await r.text(), "limit");
+  assert.equal(upstream.length, 2);
+  exhaust(SHARED);
+  assert.equal((await w.fetch(req(PUB), two())).status, 200);
+});
+for (const status of [403, 500]) {
+  test(`failover_${status}_NoRetry`, async () => {
+    const w = await freshWorker();
+    upstreamReply = () => new Response("no", { status });
+    assert.equal((await w.fetch(req(PUB), two())).status, status);
+    assert.equal(upstream.length, 1);
+  });
+}
+test("failover_UserKeyLimited_NeverRetriesWithSharedKeys", async () => {
+  const w = await freshWorker();
+  exhaust("MINE");
+  assert.equal((await w.fetch(req(PUB, { headers: { apikey: "MINE" } }), two())).status, 401);
+  assert.deepEqual(used(), ["MINE"]);
+});
+test("failover_OnlySecondKeyConfigured_Works", async () => {
+  const w = await freshWorker();
+  const r = await w.fetch(req(PUB), env({ SIWAR_KEY: undefined, SIWAR_KEY_2: "SECOND-KEY" }));
+  assert.equal(r.status, 200);
+  assert.deepEqual(used(), ["SECOND-KEY"]);
+});
+test("failover_FirstTwoKeysLimited_UsesThird", async () => {
+  const w = await freshWorker();
+  exhaust(SHARED, "SECOND-KEY");
+  const r = await w.fetch(req(PUB), env({ SIWAR_KEY_2: "SECOND-KEY", SIWAR_KEY_3: "THIRD-KEY" }));
+  assert.equal(r.status, 200);
+  assert.deepEqual(used(), [SHARED, "SECOND-KEY", "THIRD-KEY"]);
+});

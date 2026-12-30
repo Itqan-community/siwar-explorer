@@ -47,7 +47,7 @@ browser --> Worker --apikey header--> siwar.ksaa.gov.sa
 ```
 
 - Pages and `/api/*` are public: no login.
-- The shared Siwar key lives only in the Worker secret `SIWAR_KEY` and is added server-side. A user can type their own key in the page, which overrides it.
+- The shared Siwar keys live only in the Worker secrets `SIWAR_KEY`, `SIWAR_KEY_2` and `SIWAR_KEY_3` (the last two optional) and are added server-side. If Siwar answers 401 or 429 to one, the request is retried with the next and the refused key rests for 10 minutes. A user can type their own key in the page, which overrides it.
 - The proxy is not an open relay: GET only, fixed upstream host, path allowlist `/api/v1/external/{public,private}/...` plus `/api/spec`, no redirects followed, `Authorization` headers and cookies are never forwarded.
 - Responses are capped at 1 MB (`x-truncated: 1`); send header `x-full: 1` to lift the cap. Upstream calls time out after 30 s.
 - Rate limits (Workers rate-limiting bindings): 60 requests/min per IP on the shared key, 300/min per IP on your own key and `/api/spec`.
@@ -77,6 +77,7 @@ If your login has more than one account, this variable is what stops wrangler pi
 
 ```bash
 npx wrangler secret put SIWAR_KEY
+npx wrangler secret put SIWAR_KEY_2   # optional; SIWAR_KEY_3 likewise
 npx wrangler deploy
 ```
 
