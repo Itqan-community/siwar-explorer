@@ -126,20 +126,20 @@ function wordCard(root, initial) {
     try {
       const [roots, senses, syn, opp, pos] = await Promise.all(["root", "senses", "synonyms", "opposites", "pos"].map((e) => api(e, q)));
       const lines = (title, items) => [title, ...(items.length ? items : ["  none"]), ""];
-      const plain = [
+      let sensesShown = Math.min(8, senses.length); const plain = () => [
         q, "",
         ...lines(`Roots (${roots.length} hits)`, counted(roots.map((r) => r.root)).slice(0, 12).map(([t, n]) => `  ${t}${n > 1 ? ` x${n}` : ""}`)),
         ...lines(`Parts of speech (${pos.length})`, counted(pos.map((p) => p.pos).filter(Boolean)).slice(0, 12).map(([t, n]) => `  ${t}${n > 1 ? ` x${n}` : ""}`)),
         ...lines(`Synonyms (${syn.length} entries)`, syn.map((s) => `  ${s.lemma} - ${s.lexiconName}: ${(s.synonyms || []).join(", ")}`)),
         ...lines(`Opposites (${opp.length} entries)`, opp.map((s) => `  ${s.lemma} - ${s.lexiconName}: ${(s.opposites || s.antonyms || []).join(", ")}`)),
-        ...lines(`Senses (${senses.length} entries, showing 8)`, senses.slice(0, 8).map((s) => `  ${s.lemma} - ${s.lexiconName}: ${(s.senses || []).slice(0, 2).join(" / ")}`)),
+        ...lines(`Senses (${senses.length} entries${sensesShown < senses.length ? `, showing ${sensesShown}` : ""})`, senses.slice(0, sensesShown).map((s) => `  ${s.lemma} - ${s.lexiconName}: ${(s.senses || []).slice(0, 2).join(" / ")}`)),
       ].join("\n").trimEnd();
       const copy = el("button", { className: "sm" }, "Copy results");
       copy.onclick = async () => {
         try {
-          if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(plain);
+          if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(plain());
           else {
-            const ta = el("textarea", { value: plain, style: "position:fixed;opacity:0" });
+            const ta = el("textarea", { value: plain(), style: "position:fixed;opacity:0" });
             document.body.append(ta); ta.select();
             const ok = document.execCommand("copy"); ta.remove();
             if (!ok) throw new Error("copy failed");
@@ -148,6 +148,19 @@ function wordCard(root, initial) {
         } catch { copy.textContent = "Copy failed - select the text manually"; }
         setTimeout(() => { copy.textContent = "Copy results"; }, 2000);
       };
+      const senseEntry = (s) => el("div", { className: "sense" }, el("div", { className: "lexname" }, `${s.lemma} - ${s.lexiconName}`), el("div", { className: "ar" }, (s.senses || []).slice(0, 2).join(" / ")));
+      const sensesTitle = el("h3", {}, `Senses (${senses.length} entries${senses.length > 8 ? ", showing 8" : ""})`);
+      const sensesCard = el("div", { className: "card" }, sensesTitle, ...senses.slice(0, 8).map(senseEntry), senses.length ? "" : el("span", { className: "muted" }, "none"));
+      if (senses.length > 8) {
+        const showAll = el("button", { className: "sm", type: "button", style: "margin-top:8px" }, `Show all senses (${senses.length})`);
+        showAll.onclick = () => {
+          showAll.before(...senses.slice(8).map(senseEntry));
+          sensesShown = senses.length;
+          sensesTitle.textContent = `Senses (${senses.length} entries)`;
+          showAll.remove();
+        };
+        sensesCard.append(showAll);
+      }
       out.replaceChildren(
         el("div", { className: "row" }, copy),
         el("div", { className: "grid" },
@@ -155,7 +168,7 @@ function wordCard(root, initial) {
           card(`Parts of speech (${pos.length})`, ...counted(pos.map((p) => p.pos).filter(Boolean)).slice(0, 12).map(([t, n]) => chip(t, n)), pos.length ? "" : el("span", { className: "muted" }, "none"))),
         card(`Synonyms (${syn.length} entries)`, ...syn.flatMap((s) => [el("div", { className: "lexname" }, `${s.lemma} - ${s.lexiconName}`), el("div", {}, ...(s.synonyms || []).map((t) => chip(t)))]), syn.length ? "" : el("span", { className: "muted" }, "none")),
         card(`Opposites (${opp.length} entries)`, ...opp.flatMap((s) => [el("div", { className: "lexname" }, `${s.lemma} - ${s.lexiconName}`), el("div", {}, ...(s.opposites || s.antonyms || []).map((t) => chip(t)))]), opp.length ? "" : el("span", { className: "muted" }, "none")),
-        card(`Senses (${senses.length} entries, showing 8)`, ...senses.slice(0, 8).map((s) => el("div", { className: "sense" }, el("div", { className: "lexname" }, `${s.lemma} - ${s.lexiconName}`), el("div", { className: "ar" }, (s.senses || []).slice(0, 2).join(" / "))))));
+                    sensesCard);
     } catch (e) { err(out, e); }
     go.disabled = false;
   };
