@@ -54,6 +54,7 @@
 <header><b>Siwar demo</b><span>seven ideas on live Siwar data - community demo, nothing is stored</span><a href="/">Open the API explorer</a></header>
 <nav id="nav"></nav>
 <main id="main"></main>
+<div id="say" class="sr" role="status"></div>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -91,8 +92,16 @@ const lexicons = () => (lexiconsP ||= fetch("/api/v1/external/public/lexicons", 
 }));
 const lexName = (l) => l.name ?? l.title ?? l._id;
 
-const err = (box, e) => box.replaceChildren(el("div", { className: "banner err" }, e.message || String(e)));
-const hint = (box, msg) => box.replaceChildren(el("div", { className: "banner" }, msg));
+// brief screen reader announcement; the delay lets a repeated message be read again, and keeps only the last of a quick series
+let sayTimer;
+function say(box, msg) {
+  if (!box.isConnected) return; // the visitor has moved to another tab
+  clearTimeout(sayTimer); $("say").textContent = "";
+  sayTimer = setTimeout(() => { if (box.isConnected) $("say").textContent = msg; }, 100);
+}
+const err = (box, e) => { box.replaceChildren(el("div", { className: "banner err" }, e.message || String(e))); say(box, e.message || String(e)); };
+const hint = (box, msg) => { box.replaceChildren(el("div", { className: "banner" }, msg)); say(box, msg); };
+const asking = (box) => { box.replaceChildren(el("p", { className: "muted" }, "Asking Siwar...")); say(box, "Asking Siwar..."); };
 const chip = (t, n) => el("span", { className: "chip" }, t, n > 1 ? el("small", {}, ` x${n}`) : "");
 function counted(list) {
   const m = new Map(); for (const x of list) m.set(x, (m.get(x) || 0) + 1);
@@ -116,13 +125,13 @@ function parseHash() {
 
 // ---- 1. Word card
 function wordCard(root, initial) {
-  const input = el("input", { type: "text", dir: "auto", placeholder: "Arabic word, e.g. كتاب", value: initial || "كتاب" });
+  const input = el("input", { type: "text", dir: "auto", ariaLabel: "Arabic word", placeholder: "Arabic word, e.g. كتاب", value: initial || "كتاب" });
   const go = el("button", { className: "pri" }, "Look up");
   const out = el("div");
   const run = async () => {
     const q = input.value.trim(); if (!q) { hint(out, "Type an Arabic word first."); input.focus(); return; }
     remember(q);
-    go.disabled = true; out.replaceChildren(el("p", { className: "muted" }, "Asking Siwar..."));
+    go.disabled = true; asking(out);
     try {
       const [roots, senses, syn, opp, pos] = await Promise.all(["root", "senses", "synonyms", "opposites", "pos"].map((e) => api(e, q)));
       const lines = (title, items) => [title, ...(items.length ? items : ["  none"]), ""];
@@ -146,6 +155,7 @@ function wordCard(root, initial) {
           }
           copy.textContent = "Copied!";
         } catch { copy.textContent = "Copy failed - select the text manually"; }
+        say(out, copy.textContent);
         setTimeout(() => { copy.textContent = "Copy results"; }, 2000);
       };
       const senseEntry = (s) => el("div", { className: "sense" }, el("div", { className: "lexname" }, `${s.lemma} - ${s.lexiconName}`), el("div", { className: "ar" }, (s.senses || []).slice(0, 2).join(" / ")));
@@ -158,6 +168,7 @@ function wordCard(root, initial) {
           sensesShown = senses.length;
           sensesTitle.textContent = `Senses (${senses.length} entries)`;
           showAll.remove();
+          say(out, `All ${senses.length} senses shown`);
         };
         sensesCard.append(showAll);
       }
@@ -169,10 +180,11 @@ function wordCard(root, initial) {
         card(`Synonyms (${syn.length} entries)`, ...syn.flatMap((s) => [el("div", { className: "lexname" }, `${s.lemma} - ${s.lexiconName}`), el("div", {}, ...(s.synonyms || []).map((t) => chip(t)))]), syn.length ? "" : el("span", { className: "muted" }, "none")),
         card(`Opposites (${opp.length} entries)`, ...opp.flatMap((s) => [el("div", { className: "lexname" }, `${s.lemma} - ${s.lexiconName}`), el("div", {}, ...(s.opposites || s.antonyms || []).map((t) => chip(t)))]), opp.length ? "" : el("span", { className: "muted" }, "none")),
                     sensesCard);
+      say(out, `Results ready: ${roots.length} root hits, ${syn.length} synonym, ${opp.length} opposite and ${senses.length} sense entries`);
     } catch (e) { err(out, e); }
     go.disabled = false;
   };
-  go.onclick = run; input.onkeydown = (e) => e.key === "Enter" && run();
+  go.onclick = run; input.onkeydown = (e) => { if (e.key === "Enter") run(); };
   root.append(el("p", { className: "intro" }, "One word, everything Siwar knows: roots, parts of speech, synonyms, opposites and definitions."), el("div", { className: "row" }, input, go), out);
   if (initial) run();
 }
@@ -180,7 +192,7 @@ function wordCard(root, initial) {
 // ---- 2. Quran verse coverage
 function verseCoverage(root, initial) {
   const MAX = 20;
-  const ta = el("textarea", { className: "ar", dir: "rtl", placeholder: "Paste an ayah (or any Arabic text)", value: initial });
+  const ta = el("textarea", { className: "ar", dir: "rtl", ariaLabel: "Ayah or Arabic text", placeholder: "Paste an ayah (or any Arabic text)", value: initial });
   const sample = el("button", { className: "sm" }, "Try a sample");
   sample.onclick = () => { ta.value = "الحمد لله رب العالمين"; };
   const go = el("button", { className: "pri" }, "Check coverage");
@@ -197,14 +209,15 @@ function verseCoverage(root, initial) {
       words.length > MAX ? el("div", { className: "banner" }, `${words.length} distinct words; checking the first ${MAX} (rate limit).`) : "",
       el("div", { className: "bar" }, bar), sum,
       table);
-    let covered = 0, done = 0;
+    let covered = 0, done = 0, failed = 0;
+    say(out, "Asking Siwar...");
     for (const w of shown) {
       try {
         const [r, s] = await Promise.all([api("root", w), api("senses", w)]);
         const ok = r.length > 0 || s.length > 0; if (ok) covered++;
         tbody.append(el("tr", {}, el("td", { className: "ar" }, w), el("td", {}, String(r.length)), el("td", {}, String(s.length)),
           el("td", { className: "ar" }, counted(r.map((x) => x.root))[0]?.[0] || "-"), el("td", { className: ok ? "ok" : "no" }, ok ? "yes" : "no")));
-      } catch (e) { tbody.append(el("tr", {}, el("td", { className: "ar" }, w), el("td", { colSpan: 4, className: "no" }, e.message))); }
+      } catch (e) { failed++; tbody.append(el("tr", {}, el("td", { className: "ar" }, w), el("td", { colSpan: 4, className: "no" }, e.message))); }
       done++; bar.style.width = (100 * done) / shown.length + "%";
       sum.textContent = `${covered} of ${done} words have data in Siwar (${Math.round((100 * covered) / done)}%)`;
       await sleep(250);
@@ -221,6 +234,7 @@ function verseCoverage(root, initial) {
       downloadCsv("verse-coverage.csv", rows);
     };
     out.insertBefore(dl, table);
+    say(out, sum.textContent + (failed ? `, ${failed} failed` : ""));
     go.disabled = false;
   };
   root.append(el("p", { className: "intro" }, "Which words of a verse does Siwar actually know? Words are stripped of diacritics, de-duplicated, then looked up for roots and senses. Matching is fuzzy, so \"covered\" means Siwar returned something."),
@@ -230,14 +244,14 @@ function verseCoverage(root, initial) {
 
 // ---- 3. Root family
 function rootFamily(root, initial) {
-  const input = el("input", { type: "text", dir: "auto", placeholder: "Three-letter root, e.g. كتب", value: initial || "كتب" });
+  const input = el("input", { type: "text", dir: "auto", ariaLabel: "Three-letter root", placeholder: "Three-letter root, e.g. كتب", value: initial || "كتب" });
   const go = el("button", { className: "pri" }, "Find family");
   const out = el("div");
   go.onclick = async () => {
     const q = input.value.trim(); if (!q) { hint(out, "Type a three-letter root first."); input.focus(); return; }
     remember(q);
     const want = strip(q).replace(/\s+/g, "");
-    go.disabled = true; out.replaceChildren(el("p", { className: "muted" }, "Asking Siwar..."));
+    go.disabled = true; asking(out);
     try {
       const all = await api("root", q);
       const fam = all.filter((r) => strip(r.root || "").replace(/\s+/g, "") === want);
@@ -247,6 +261,7 @@ function rootFamily(root, initial) {
       out.replaceChildren(
         el("div", { className: "banner" }, `Siwar returned ${all.length} fuzzy hits; ${fam.length} have exactly this root (${lemmas.length} distinct lemmas). Others: ${unique(all.map((r) => r.root)).filter((x) => strip(x).replace(/\s+/g, "") !== want).slice(0, 6).join(" , ") || "none"}`),
         card("Lemmas sharing the root", ...lemmas.map(([l, rs]) => el("span", { className: "chip", title: unique(rs.map((r) => r.lexiconName)).join(" / ") }, rs[0].lemma, el("small", {}, ` ${unique(rs.map((r) => r.lexiconName)).length} lex.`))), lemmas.length ? "" : el("span", { className: "muted" }, "none")));
+      say(out, `${lemmas.length} lemmas share this root`);
     } catch (e) { err(out, e); }
     go.disabled = false;
   };
@@ -257,7 +272,7 @@ function rootFamily(root, initial) {
 
 // ---- 4. Lexicon comparison
 function lexCompare(root, initial) {
-  const input = el("input", { type: "text", dir: "auto", placeholder: "Arabic word", value: initial || "كتاب" });
+  const input = el("input", { type: "text", dir: "auto", ariaLabel: "Arabic word", placeholder: "Arabic word", value: initial || "كتاب" });
   const go = el("button", { className: "pri" }, "Compare");
   const pick = el("div", { className: "lexpick" }, "Loading lexicons...");
   const out = el("div");
@@ -272,12 +287,13 @@ function lexCompare(root, initial) {
     const names = Object.fromEntries((await lexicons()).map((l) => [l._id, lexName(l)]));
     if (!out.isConnected) return;
     remember(q);
-    go.disabled = true; out.replaceChildren(el("p", { className: "muted" }, "Asking Siwar..."));
+    go.disabled = true; asking(out);
     try {
       const res = await Promise.all(ids.map((id) => api("senses", q, id)));
       out.replaceChildren(el("div", { className: "grid" }, ...ids.map((id, i) => card(`${names[id]} - ${res[i].length} entries`,
         ...res[i].slice(0, 4).map((s) => el("div", { className: "sense" }, el("div", { className: "lexname" }, s.lemma), el("div", { className: "ar" }, (s.senses || []).slice(0, 2).join(" / ")))),
         res[i].length ? "" : el("span", { className: "muted" }, "no entry for this word")))));
+      say(out, `Results ready: ${ids.map((id, i) => `${names[id]} ${res[i].length}`).join(", ")} entries`);
     } catch (e) { err(out, e); }
     go.disabled = false;
   };
@@ -306,7 +322,7 @@ function downloadCsv(name, rows) {
 // ---- 5. Lexicon scorecard
 function scorecard(root, initial) {
   const MAX = 12;
-  const ta = el("textarea", { className: "ar", dir: "rtl", style: "min-height:56px", value: initial || "كتاب علم ماء قلب بيت رحمة صبر ليل" });
+  const ta = el("textarea", { className: "ar", dir: "rtl", ariaLabel: "Arabic words to score", style: "min-height:56px", value: initial || "كتاب علم ماء قلب بيت رحمة صبر ليل" });
   const go = el("button", { className: "pri" }, "Score the lexicons");
   const out = el("div");
   go.onclick = async () => {
@@ -331,6 +347,7 @@ function scorecard(root, initial) {
         el("tbody", {}, ...rows.map(([name, s]) => el("tr", {}, el("td", { className: "ar" }, name), heat(s.sen.size), el("td", { className: "heat" }, String(s.nsen)), heat(s.syn.size), heat(s.pos.size))))));
       note.textContent = `${n} of ${words.length} words done. ${stats.size} of ${total} lexicons had any hit; ${total - stats.size} had none for this list. Matching is fuzzy, so counts are entries Siwar matched.`;
     };
+    say(out, "Asking Siwar...");
     try {
       total = (await lexicons()).length;
       for (let i = 0; i < words.length; i++) {
@@ -346,7 +363,8 @@ function scorecard(root, initial) {
         bar.style.width = (100 * (i + 1)) / words.length + "%";
         render(i + 1);
       }
-    } catch (e) { out.prepend(el("div", { className: "banner err" }, e.message)); }
+      say(out, `Done: ${stats.size} of ${total} lexicons had any hit`);
+    } catch (e) { out.prepend(el("div", { className: "banner err" }, e.message)); say(out, e.message); }
     save.hidden = csvRows.length < 2;
     go.disabled = false;
   };
@@ -357,14 +375,14 @@ function scorecard(root, initial) {
 
 // ---- 6. Interactive verse reader
 function verseReader(root, initial) {
-  const ta = el("textarea", { className: "ar", dir: "rtl", placeholder: "Paste an ayah, then tap any word", value: initial || "الحمد لله رب العالمين" });
+  const ta = el("textarea", { className: "ar", dir: "rtl", ariaLabel: "Ayah", placeholder: "Paste an ayah, then tap any word", value: initial || "الحمد لله رب العالمين" });
   const go = el("button", { className: "pri" }, "Read");
   const verse = el("div", { className: "verse ar" }), panel = el("div");
   const cache = new Map();
   const lookup = async (tok, span) => {
     const w = bare(tok);
     verse.querySelectorAll(".w.on").forEach((x) => x.classList.remove("on")); span.classList.add("on");
-    panel.replaceChildren(el("p", { className: "muted" }, "Asking Siwar..."));
+    asking(panel);
     try {
       if (!cache.has(w)) cache.set(w, await Promise.all(["root", "senses", "synonyms"].map((e) => api(e, w))));
       const [roots, senses, syn] = cache.get(w);
@@ -372,6 +390,7 @@ function verseReader(root, initial) {
         card(`Root of ${tok}`, ...counted(roots.map((r) => r.root)).slice(0, 4).map(([t, n]) => chip(t, n)), roots.length ? "" : el("span", { className: "muted" }, "none")),
         card("Synonyms", ...unique(syn.flatMap((s) => s.synonyms || [])).slice(0, 12).map((t) => chip(t)), syn.length ? "" : el("span", { className: "muted" }, "none"))),
         card(`Senses (${senses.length} entries, showing 5)`, ...senses.slice(0, 5).map((s) => el("div", { className: "sense" }, el("div", { className: "lexname" }, `${s.lemma} - ${s.lexiconName}`), el("div", { className: "ar" }, (s.senses || []).slice(0, 1).join(" / ")))), senses.length ? "" : el("span", { className: "muted" }, "none")));
+      say(panel, `${tok}: root ${counted(roots.map((r) => r.root))[0]?.[0] || "none"}, ${senses.length} sense and ${syn.length} synonym entries`);
     } catch (e) { err(panel, e); }
   };
   const render = () => {
@@ -383,6 +402,7 @@ function verseReader(root, initial) {
       return el("span", {}, s, " ");
     }));
     panel.replaceChildren();
+    say(panel, `Words ready: ${verse.querySelectorAll(".w").length}`);
   };
   go.onclick = () => { if (ta.value.trim()) remember(ta.value.trim()); render(); }; render();
   root.append(el("p", { className: "intro" }, "A Quran reader powered by Siwar: tap any word to see its root, definitions and synonyms. Paste any ayah; diacritics are fine."), ta, el("div", { className: "row", style: "margin-top:8px" }, go), verse, panel);
@@ -391,7 +411,7 @@ function verseReader(root, initial) {
 // ---- 7. Root constellation
 function constellation(root, initial) {
   const NS = "http://www.w3.org/2000/svg", W = 900, H = 640, CX = W / 2, CY = H / 2;
-  const input = el("input", { type: "text", dir: "auto", value: initial || "كتاب", placeholder: "Arabic word" });
+  const input = el("input", { type: "text", dir: "auto", ariaLabel: "Arabic word", value: initial || "كتاب", placeholder: "Arabic word" });
   const go = el("button", { className: "pri" }, "Draw");
   const out = el("div");
   const s = (tag, attrs = {}, text) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; return e; };
@@ -415,11 +435,11 @@ function constellation(root, initial) {
   go.onclick = async () => {
     const q = input.value.trim(); if (!q) { hint(out, "Type an Arabic word first."); input.focus(); return; }
     remember(q);
-    go.disabled = true; out.replaceChildren(el("p", { className: "muted" }, "Asking Siwar..."));
+    go.disabled = true; asking(out);
     try {
       const hits = await api("root", q);
       const top = counted(hits.map((h) => h.root).filter(Boolean))[0]?.[0];
-      if (!top) { out.replaceChildren(el("div", { className: "banner" }, "Siwar returned no root for this word.")); go.disabled = false; return; }
+      if (!top) { hint(out, "Siwar returned no root for this word."); go.disabled = false; return; }
       const fam = hits.filter((h) => h.root === top);
       const byLemma = new Map(); for (const h of fam) { const k = bare(h.lemma); (byLemma.get(k) || byLemma.set(k, []).get(k)).push(h); }
       const lemmas = [...byLemma].slice(0, 14);
@@ -432,7 +452,7 @@ function constellation(root, initial) {
         lines.append(s("line", { x1: CX, y1: CY, x2: x, y2: y }));
         let open = null;
         node(nodes, x, y, hs[0].lemma, "#fff", `${unique(hs.map((h) => h.lexiconName)).length} lexicon(s): ${unique(hs.map((h) => h.lexiconName)).join(" / ")}`, async () => {
-          if (open) { open.forEach((n) => n.remove()); open = null; return; }
+          if (open) { open.forEach((n) => n.remove()); open = null; say(out, "Synonyms hidden"); return; }
           open = [];
           try {
             const syn = unique((await api("synonyms", k)).flatMap((r) => r.synonyms || [])).slice(0, 6);
@@ -443,9 +463,11 @@ function constellation(root, initial) {
               open.push(ln, node(nodes, sx, sy, t, "#e8f3ee", "synonym"));
             });
             if (!syn.length) open.push(node(nodes, x + 80 * Math.cos(a), y + 80 * Math.sin(a), "no synonyms", "#f6f7f9", ""));
-          } catch (e) { open = null; }
+            say(out, syn.length ? `Synonyms: ${syn.join(", ")}` : "No synonyms");
+          } catch (e) { if (open) say(out, e.message); open = null; }
         });
       });
+      say(out, `Top root ${top}, ${lemmas.length} words shown`);
     } catch (e) { err(out, e); }
     go.disabled = false;
   };
@@ -461,7 +483,7 @@ function show(i, q = "") {
   i = Math.min(Math.max(i, 0), TABS.length - 1);
   q = q.trim();
   currentTab = i;
-  [...$("nav").children].forEach((b, j) => b.classList.toggle("on", i === j));
+  [...$("nav").children].forEach((b, j) => { b.classList.toggle("on", i === j); b.ariaCurrent = i === j; });
   main.replaceChildren(); TABS[i][1](main, q);
   remember(q);
 }

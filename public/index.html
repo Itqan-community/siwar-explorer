@@ -15,6 +15,8 @@
   aside h3{font-size:11px;text-transform:uppercase;color:var(--mut);margin:10px 4px 4px;letter-spacing:.04em}
   aside summary{cursor:pointer;font-size:11px;text-transform:uppercase;color:var(--mut);margin:10px 4px 4px;letter-spacing:.04em}
   .ep{padding:5px 8px;border-radius:5px;cursor:pointer;display:flex;gap:6px;align-items:center}
+  aside button.ep,aside .hist button{width:100%;border:0;background:none;color:inherit;text-align:left}aside button.ep{border-radius:5px}
+  .ep:focus-visible,.hist button:focus-visible{outline:3px solid currentColor;outline-offset:-3px}
   .ep:hover{background:#e8ecf2}.ep.on{background:#dbe7ff}
   .m{font-size:10px;font-weight:700;color:#fff;background:var(--grn);border-radius:3px;padding:1px 4px}
   main{flex:1;display:flex;flex-direction:column;min-width:0}
@@ -38,7 +40,7 @@
   .banner.err{background:#fdecec;border-color:#f3a6a6}
   table{border-collapse:collapse;width:100%;background:#fff} td,th{border:1px solid var(--bd);padding:4px 8px;text-align:left}
   .tabs{display:flex;gap:4px}.tabs button.on{background:#dbe7ff}
-  .hist div{padding:3px 6px;cursor:pointer;border-radius:4px;font-size:12px;word-break:break-all}.hist div:hover{background:#e8ecf2}
+  aside .hist button{display:block;padding:3px 6px;border-radius:4px;font-size:12px;word-break:break-all}.hist button:hover{background:#e8ecf2}
   .lex{max-height:140px;overflow:auto;border:1px solid var(--bd);border-radius:5px;background:#fff;padding:4px 8px;margin-top:4px}
   .lex label{display:block;color:var(--ink)}
   [dir=auto]{unicode-bidi:plaintext}
@@ -56,7 +58,7 @@
       <button class="pri" id="send" disabled>Send</button><button id="curl" disabled>Copy as cURL</button>
       <button id="runall">Run all public</button></div>
     <div class="keyrow">
-      <span style="color:var(--mut)">API key</span>
+      <label for="key" style="color:var(--mut)">API key</label>
       <input type="password" id="key" placeholder="Your Siwar API key" autocomplete="off" spellcheck="false">
       <label><input type="checkbox" id="reveal"> reveal</label>
       <label><input type="checkbox" id="remember"> Remember in this browser</label>
@@ -66,6 +68,7 @@
     <div class="resp" id="resp"><span style="color:var(--mut)">Response appears here.</span></div>
   </main>
 </div>
+<div id="say" class="sr" role="status"></div>
 <script>
 "use strict";
 const SAMPLE = "محرك";
@@ -75,6 +78,12 @@ const el = (tag, props = {}, ...kids) => {
   e.append(...kids);
   return e;
 };
+// brief screen reader announcement; the delay lets a repeated message be read again, and keeps only the last of a quick series
+let sayTimer;
+function say(msg) {
+  clearTimeout(sayTimer); $("say").textContent = "";
+  sayTimer = setTimeout(() => { $("say").textContent = msg; }, 100);
+}
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch {} },
@@ -107,6 +116,7 @@ async function loadSpec() {
     $("eps").replaceChildren();
     $("specErr").replaceChildren(el("div", { className: "banner err" },
       "Couldn't load the endpoint list from Siwar. ", el("button", { onclick: loadSpec }, "Retry")));
+    say("Couldn't load the endpoint list from Siwar");
   }
 }
 
@@ -115,7 +125,7 @@ function renderList() {
   box.replaceChildren();
   for (const group of ["public", "private"]) {
     const items = endpoints.filter((e) => e.group === group).map((e) => {
-      const d = el("div", { className: "ep", title: e.summary, onclick: () => select(e) }, el("span", { className: "m" }, "GET"), e.name);
+      const d = el("button", { className: "ep", title: e.summary, onclick: () => select(e) }, el("span", { className: "m" }, "GET"), e.name);
       d.dataset.path = e.path;
       return d;
     });
@@ -126,14 +136,14 @@ function renderList() {
 
 function select(e, values = {}) {
   current = e;
-  document.querySelectorAll(".ep").forEach((n) => n.classList.toggle("on", n.dataset.path === e.path));
+  document.querySelectorAll(".ep").forEach((n) => { n.classList.toggle("on", n.dataset.path === e.path); n.ariaCurrent = n.dataset.path === e.path; });
   const form = $("form");
   form.replaceChildren();
   for (const p of e.params) {
-    const input = el("input", { type: "text", name: p.name, dir: "auto" });
+    const input = el("input", { type: "text", id: "p-" + p.name, name: p.name, dir: "auto" });
     input.value = values[p.name] ?? p.schema?.example ?? "";
     input.addEventListener("input", refreshUrl);
-    form.append(el("label", {}, p.name, p.required ? el("span", { className: "req" }, " *") : ""), input);
+    form.append(el("label", { htmlFor: "p-" + p.name }, p.name, p.required ? el("span", { className: "req" }, " *") : ""), input);
     if (p.name === "lexiconIds") form.append(el("span"), lexiconPicker(input));
   }
   $("send").disabled = $("curl").disabled = false;
@@ -151,7 +161,7 @@ function lexiconPicker(input) {
       try { lexicons = JSON.parse(r.text); } catch { lexicons = []; }
     }
     list.replaceChildren();
-    if (!Array.isArray(lexicons) || !lexicons.length) return list.append("No lexicons returned (check key).");
+    if (!Array.isArray(lexicons) || !lexicons.length) { say("No lexicons returned (check key)"); return list.append("No lexicons returned (check key)."); }
     const chosen = new Set(input.value.split(",").map((s) => s.trim()).filter(Boolean));
     for (const lx of lexicons) {
       const id = String(lx._id ?? lx.id);
@@ -225,6 +235,7 @@ function showResult(r, path) {
       el("button", { onclick: () => download(path) }, "Download full JSON")));
   }
   box.append(el("pre", { dir: "auto" }, pretty(r.text)));
+  say(`${r.status ? `Response ${r.status}, ${fmtSize(r.size)}` : "Error"}${msg ? `. ${msg}` : ""}${r.truncated ? ". Truncated at 1 MB" : ""}`);
 }
 
 async function download(path) {
@@ -238,10 +249,12 @@ async function send() {
   const missing = current.params.filter((p) => p.required && !values()[p.name]);
   if (missing.length) {
     $("resp").replaceChildren(el("div", { className: "banner err" }, `Required: ${missing.map((p) => p.name).join(", ")}`));
+    say(`Required: ${missing.map((p) => p.name).join(", ")}`);
     return;
   }
   const path = pathWithQuery();
   $("send").disabled = true;
+  say("Sending...");
   const r = await call(path);
   $("send").disabled = false;
   showResult(r, path);
@@ -256,7 +269,7 @@ function addHistory(path, vals) {
   renderHistory();
 }
 function renderHistory() {
-  $("hist").replaceChildren(...hist().map((h) => el("div", {
+  $("hist").replaceChildren(...hist().map((h) => el("button", {
     dir: "auto",
     onclick: () => { const e = endpoints.find((x) => x.path === h.path); if (e) select(e, h.vals); },
   }, `${h.path.split("/").slice(-2).join("/")} ${Object.values(h.vals).filter(Boolean).join(" | ")}`)));
@@ -278,21 +291,25 @@ async function runAll() {
   box.replaceChildren(el("div", { className: "banner" }, `Running public endpoints with sample word ${SAMPLE} (~1 req/sec)...`),
     el("table", {}, el("thead", {}, el("tr", {}, ...["Endpoint", "Status", "ms", "Size", "Result"].map((h) => el("th", {}, h)))), tbody));
   $("runall").disabled = true;
+  say("Running public endpoints...");
+  let passed = 0;
   for (const e of endpoints.filter((x) => x.group === "public")) {
     const qs = new URLSearchParams();
     for (const p of e.params) if (p.name === "query") qs.set("query", SAMPLE);
     const r = await call(e.path + (qs.toString() ? "?" + qs : ""));
-    const ok = r.status >= 200 && r.status < 300;
+    const ok = r.status >= 200 && r.status < 300; if (ok) passed++;
     tbody.append(el("tr", {}, el("td", {}, e.name), el("td", {}, String(r.status || "ERR")), el("td", {}, String(r.ms)),
       el("td", {}, fmtSize(r.size)), el("td", { style: `color:var(--${ok ? "grn" : "red"})` }, ok ? "PASS" : "FAIL " + message(r.status, r.text))));
     await new Promise((res) => setTimeout(res, 1000));
   }
   $("runall").disabled = false;
+  say(`Done: ${passed} of ${tbody.rows.length} endpoints passed`);
 }
 
 function clearHistory(){
   store.del("hist");
   renderHistory(); // refresh after clear
+  say("History cleared");
 }
 
 // ---------- wiring
