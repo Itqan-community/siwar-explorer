@@ -12,6 +12,8 @@ html{scroll-behavior:smooth}
 body{font-family:"Readex Pro",system-ui,sans-serif;background:var(--bg);color:var(--txt)}
 code,pre{font-family:"JetBrains Mono",ui-monospace,Menlo,monospace}
 a{color:var(--brand)}
+/* read by screen readers only */
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 
 /* top bar: gradient band like the itqan.dev CTA */
 header{background:linear-gradient(135deg,var(--gs),var(--ge))!important;border-bottom:0!important;color:#fff}
